@@ -2363,6 +2363,9 @@ st.markdown("""
         font-size: 0.78rem;
         font-weight: 600;
     }
+    [data-testid="stHorizontalBlock"] {
+        gap: 0.85rem !important;
+    }
     .kpi-card {
         background: var(--dp-card-bg);
         border: 1px solid var(--dp-card-border);
@@ -2371,6 +2374,15 @@ st.markdown("""
         padding: 1.0rem 1.15rem;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
         height: 100%;
+    }
+    @media (max-width: 768px) {
+        [data-testid="stHorizontalBlock"] {
+            row-gap: 0.8rem !important;
+        }
+        .kpi-card {
+            margin-bottom: 0.45rem;
+            padding: 0.95rem 1.05rem;
+        }
     }
     .kpi-card.accent-deep { border-top-color: #3D92A1; }
     .kpi-card.accent-warn { border-top-color: #E5A93B; }
