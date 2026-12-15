@@ -754,11 +754,14 @@ def init_db():
     conn.commit()
     conn.close()
 
-def ensure_db_initialized():
+@st.cache_resource(show_spinner=False)
+def _init_db_once(cloud_active: bool):
     init_db()
     return True
 
-ensure_db_initialized()
+def ensure_db_initialized():
+    return _init_db_once(is_cloud_db_active())
+
 
 # ==============================================================================
 # VOUCHER CALCULATION & SECURITY FRAUD DETECTION ENGINE
@@ -1524,18 +1527,30 @@ def deduplicate_sales_table(conn):
 
     return deduped.sort_values(["tx_date", "tx_timestamp"], ascending=[False, False]).reset_index(drop=True)
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def load_all_tables():
     ensure_db_initialized()
     conn = get_db_conn()
-    tx_df = db_read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
-    sal_df = db_read_sql("SELECT * FROM area_salaries ORDER BY area_name", conn)
-    pic_df = db_read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
-    tier_df = db_read_sql("SELECT * FROM incentive_tiers ORDER BY min_achv ASC", conn)
-    rules_df = db_read_sql("SELECT * FROM voucher_rules ORDER BY effective_from ASC", conn)
-    voucher_df = db_read_sql("SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC", conn)
-    cost_df = db_read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
-    settings_df = db_read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
+    queries = [
+        "SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC",
+        "SELECT * FROM area_salaries ORDER BY area_name",
+        "SELECT * FROM pic_master ORDER BY area_name, pic_name",
+        "SELECT * FROM incentive_tiers ORDER BY min_achv ASC",
+        "SELECT * FROM voucher_rules ORDER BY effective_from ASC",
+        "SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC",
+        "SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC",
+        "SELECT setting_key, setting_value FROM app_settings",
+    ]
+    if conn.is_cloud:
+        for q in queries:
+            conn.queue_stmt(q, None)
+        res_batch = conn.flush()
+        dfs = [pd.DataFrame(rows, columns=cols) for (cols, rows, _) in res_batch]
+        tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, settings_df = dfs
+    else:
+        tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, settings_df = [
+            db_read_sql(q, conn) for q in queries
+        ]
     conn.close()
     s_map = dict(zip(settings_df["setting_key"], settings_df["setting_value"])) if not settings_df.empty else {}
     if not pic_df.empty:
@@ -3352,24 +3367,31 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
     if voucher_all.empty:
         st.warning("No E-Wallet voucher claims imported yet. Go to **Upload & Update Excel Data** and upload `Klaim Voucher Digital - Davies Paints (Responses).xlsx`.")
     else:
-        # 1. FILTERS (TOP BAR)
+        # 1. FILTERS (TOP BAR - 2 CLEAN ALIGNED ROWS)
         with st.container(border=True):
-            vf1, vf2, vf3, vf4, vf5 = st.columns([1.4, 1.1, 1.1, 1.2, 1.1])
+            vf1, vf_m, vf4 = st.columns([1.4, 1.1, 1.3])
             with vf1:
-                v_kw = st.text_input("Search Customer, Receipt No, Phone, or E-Wallet:", placeholder="e.g. Chan Jayadi, CB03288, 0811...")
+                v_kw = st.text_input("Search Customer, Receipt, Phone, or E-Wallet:", placeholder="e.g. Chan Jayadi, CB03288, 0811...")
+            with vf_m:
+                v_months_opt = ["All Months"] + sorted([m for m in voucher_all["claim_month"].dropna().unique() if str(m).strip() != ""], reverse=True)
+                f_vmonth = st.selectbox("Filter Month:", v_months_opt, key="f_voucher_month")
+            with vf4:
+                v_stores_opt = ["All Stores"] + sorted([s for s in voucher_all["store_name"].dropna().unique() if s != ""])
+                f_vstore = st.selectbox("Filter Store:", v_stores_opt)
+
+            vf2, vf3, vf5 = st.columns([1.2, 1.2, 1.4])
             with vf2:
                 merchants_opt = ["All Merchants"] + sorted([m for m in voucher_all["merchant"].dropna().unique() if m != ""])
                 f_merchant = st.selectbox("Merchant:", merchants_opt)
             with vf3:
                 v_status_opt = ["All Statuses", "Done", "Pending", "Duplicate", "Rejected"]
                 f_vstatus = st.selectbox("Claim Status:", v_status_opt)
-            with vf4:
-                v_stores_opt = ["All Stores"] + sorted([s for s in voucher_all["store_name"].dropna().unique() if s != ""])
-                f_vstore = st.selectbox("Store:", v_stores_opt)
             with vf5:
                 f_sec = st.selectbox("Security Filter:", ["All Claims", "Flagged / Suspicious Only", "Clean Only"])
 
         vc_f = voucher_all.copy()
+        if f_vmonth != "All Months":
+            vc_f = vc_f[vc_f["claim_month"] == f_vmonth]
         if v_kw.strip():
             k = v_kw.strip().lower()
             vc_f = vc_f[
