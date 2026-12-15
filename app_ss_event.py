@@ -923,8 +923,8 @@ def ingest_voucher_files(uploaded_files, mode="append"):
     ensure_db_initialized()
     conn = get_db_conn()
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
-    sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-    pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+    sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+    pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
 
     parts = []
     for uf in uploaded_files:
@@ -1454,15 +1454,15 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
                     )
                     upd_ex_cnt += 1
         if to_insert:
-            pd.DataFrame(to_insert).to_sql("sales_transactions", conn, if_exists="append", index=False)
+            db_to_sql(pd.DataFrame(to_insert), "sales_transactions", conn, if_exists="append", index=False)
             added_cnt = len(to_insert)
 
     # Also refresh voucher claims in case newly imported sales fill missing sales_include_rp
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
     vc_df = db_read_sql("SELECT * FROM voucher_claims", conn)
     if not vc_df.empty:
-        all_sales_now = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-        all_pos_now = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+        all_sales_now = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+        all_pos_now = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
         recomp = recompute_voucher_security_and_values(vc_df, rules_df, sales_df=all_sales_now, partner_pos_df=all_pos_now)
         conn.execute("DELETE FROM voucher_claims")
         db_to_sql(recomp, "voucher_claims", conn, if_exists="append", index=False)
@@ -1513,14 +1513,14 @@ def deduplicate_sales_table(conn):
 def load_all_tables():
     ensure_db_initialized()
     conn = get_db_conn()
-    tx_df = pd.read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
+    tx_df = db_read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
     sal_df = db_read_sql("SELECT * FROM area_salaries ORDER BY area_name", conn)
-    pic_df = pd.read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
+    pic_df = db_read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
     tier_df = db_read_sql("SELECT * FROM incentive_tiers ORDER BY min_achv ASC", conn)
     rules_df = db_read_sql("SELECT * FROM voucher_rules ORDER BY effective_from ASC", conn)
     voucher_df = db_read_sql("SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC", conn)
-    cost_df = pd.read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
-    settings_df = pd.read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
+    cost_df = db_read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
+    settings_df = db_read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
     conn.close()
     s_map = dict(zip(settings_df["setting_key"], settings_df["setting_value"])) if not settings_df.empty else {}
     if not pic_df.empty:
@@ -3308,9 +3308,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             conn = get_db_conn()
             conn.execute("DELETE FROM event_cost_ledger")
             if not clean_led.empty:
-                clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]].to_sql(
-                    "event_cost_ledger", conn, if_exists="append", index=False
-                )
+                clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", db_to_sql("cost_note"]], "event_cost_ledger", conn, if_exists="append", index=False)
             conn.commit()
             conn.close()
             st.cache_data.clear()
@@ -4028,8 +4026,8 @@ elif menu == "Upload & Update Excel Data":
                 rem_rules = db_read_sql("SELECT * FROM voucher_rules", conn_cl)
                 rem_vc = db_read_sql("SELECT * FROM voucher_claims", conn_cl)
                 if not rem_vc.empty:
-                    rem_sales = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
-                    rem_pos = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
+                    rem_sales = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
+                    rem_pos = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
                     recomp_rem = recompute_voucher_security_and_values(rem_vc, rem_rules, sales_df=rem_sales, partner_pos_df=rem_pos)
                     conn_cl.execute("DELETE FROM voucher_claims")
                     db_to_sql(recomp_rem, "voucher_claims", conn_cl, if_exists="append", index=False)
@@ -4045,8 +4043,8 @@ elif menu == "Upload & Update Excel Data":
     # Live Diagnostic Inspector so user can immediately verify what receipts are in Sales DB vs Partner POS DB
     with st.expander("Database & Partner POS Receipt Inspector (Verify Uploaded Receipts)", expanded=False):
         conn_diag = get_db_conn()
-        pos_diag = pd.read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
-        tx_diag = pd.read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
+        pos_diag = db_read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
+        tx_diag = db_read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
         conn_diag.close()
 
         d1, d2 = st.columns(2)
@@ -4105,8 +4103,8 @@ elif menu == "Master PIC, Area Salary & Rules":
             db_to_sql(clean_r, "voucher_rules", conn, if_exists="append", index=False)
 
             existing_vc = db_read_sql("SELECT * FROM voucher_claims", conn)
-            sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-            pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+            sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+            pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
             if not existing_vc.empty:
                 recomp = recompute_voucher_security_and_values(existing_vc, clean_r, sales_df=sales_df, partner_pos_df=pos_df_db)
                 conn.execute("DELETE FROM voucher_claims")
