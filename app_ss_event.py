@@ -3308,7 +3308,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             conn = get_db_conn()
             conn.execute("DELETE FROM event_cost_ledger")
             if not clean_led.empty:
-                clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", db_to_sql("cost_note"]], "event_cost_ledger", conn, if_exists="append", index=False)
+                db_to_sql(clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]], "event_cost_ledger", conn, if_exists="append", index=False)
             conn.commit()
             conn.close()
             st.cache_data.clear()
