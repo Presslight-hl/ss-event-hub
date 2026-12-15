@@ -267,6 +267,18 @@ def db_to_sql(df, table_name, conn, if_exists="append", index=False):
 # ==============================================================================
 # HELPER FUNCTIONS: PARSING, PRODUCT NORMALIZATION & DATABASE ENGINE
 # ==============================================================================
+def normalize_store_name(val):
+    if pd.isna(val):
+        return ""
+    raw = str(val).strip()
+    if raw in ("", "-", "nan", "None", "NaN", "NAN", "NONE"):
+        return ""
+    # Collapse extra spaces & standardize uppercase so Mitra10 IMAM BONJOL == MITRA10 IMAM BONJOL
+    u = re.sub(r"\s+", " ", raw).upper().strip()
+    # Unify spacing variations like "MITRA 10" -> "MITRA10"
+    u = re.sub(r"\bMITRA\s+10\b", "MITRA10", u)
+    return u
+
 def clean_phone(val):
     if pd.isna(val):
         return ""
@@ -736,6 +748,9 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_date ON voucher_claims(claim_date);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_merchant ON voucher_claims(merchant);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_rcpt ON voucher_claims(receipt_norm);")
+    conn.execute("UPDATE sales_transactions SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
+    conn.execute("UPDATE voucher_claims SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
+    conn.execute("UPDATE partner_pos_sales SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
     conn.commit()
     conn.close()
 
@@ -959,7 +974,7 @@ def ingest_voucher_files(uploaded_files, mode="append"):
         df["receipt_link"] = pick(["Bukti Foto Struk", "Receipt Link", "Bukti Struk", "receipt_link"]).fillna("").astype(str).str.strip()
         st1 = pick(["Nama Store", "Store Name", "Toko", "store_name"]).fillna("").astype(str).str.strip()
         st2 = pick(["Nama Store 2"]).fillna("").astype(str).str.strip()
-        df["store_name"] = np.where(st1 != "", st1, st2)
+        df["store_name"] = pd.Series(np.where(st1 != "", st1, st2), index=raw.index).apply(normalize_store_name)
 
         df["receipt_no"] = pick(["Receipt No", "No Receipt", "No. Receipt", "No Struk", "receipt_no"]).fillna("").astype(str).str.strip()
         df["receipt_norm"] = df["receipt_no"].apply(normalize_receipt_no)
@@ -1080,7 +1095,7 @@ def build_partner_pos_lookup(partner_files):
             "qty_num": pd.to_numeric(s_qty, errors="coerce").fillna(1.0) if s_qty is not None else 1.0,
             "tx_date": dt_parsed.dt.strftime("%Y-%m-%d").fillna(""),
             "tx_month": dt_parsed.dt.strftime("%Y-%m").fillna(""),
-            "store_name": s_store.fillna("").astype(str).str.strip() if s_store is not None else "",
+            "store_name": s_store.apply(normalize_store_name) if s_store is not None else "",
             "item_code": s_icode.fillna("").astype(str).str.strip() if s_icode is not None else "",
             "tier_raw": s_tier.fillna("").astype(str).str.strip() if s_tier is not None else "",
             "vol_raw": pd.to_numeric(s_vol, errors="coerce") if s_vol is not None else np.nan,
@@ -1352,7 +1367,7 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
         df["tx_month"] = ts_parsed.dt.strftime("%Y-%m").fillna("")
 
         df["pic_name"] = pick(["Name", "Nama PIC", "PIC", "pic_name"]).fillna("").astype(str).str.strip()
-        df["store_name"] = pick(["Store Name", "Store", "Toko", "store_name"]).fillna("").astype(str).str.strip()
+        df["store_name"] = pick(["Store Name", "Store", "Toko", "store_name"]).apply(normalize_store_name)
         df["customer_name"] = pick(["Customer Name", "Customer", "Nama Customer", "customer_name"]).fillna("").astype(str).str.strip()
         df["customer_email"] = pick(["Customer Email", "Email", "customer_email"]).fillna("").astype(str).str.strip()
         df["customer_phone"] = pick(["Customer Number", "Phone", "No HP", "customer_phone"]).apply(clean_phone)
@@ -1537,6 +1552,10 @@ def load_all_tables():
                     pic_df.at[idx, "active_from"] = m_tx[0] if m_tx else "2026-10"
                 else:
                     pic_df.at[idx, "active_from"] = "2026-10"
+    if not tx_df.empty and "store_name" in tx_df.columns:
+        tx_df["store_name"] = tx_df["store_name"].apply(normalize_store_name)
+    if not voucher_df.empty and "store_name" in voucher_df.columns:
+        voucher_df["store_name"] = voucher_df["store_name"].apply(normalize_store_name)
     usd_rate = float(s_map.get("usd_rate", 17500.0))
     def_service = float(s_map.get("default_service_rp", 150000.0))
     return tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, usd_rate, def_service
@@ -1759,7 +1778,7 @@ def build_unified_filter_transactions(tx_df, voucher_df, pic_df, include_unsubmi
         "tx_id": "POS-" + pos_unsubmitted["pos_id"].str[:10].str.upper(),
         "tx_date": pos_unsubmitted["tx_date"].fillna("").astype(str).str.strip(),
         "tx_month": pos_unsubmitted["tx_month"].fillna("").astype(str).str.strip(),
-        "store_name": pos_unsubmitted["store_name"].fillna("").astype(str).str.strip(),
+        "store_name": pos_unsubmitted["store_name"].apply(normalize_store_name),
         "item_code": pos_unsubmitted["item_code"].fillna("").astype(str).str.strip(),
         "product": pos_unsubmitted["item_raw"].fillna("").astype(str).str.strip(),
         "color_code": "-",
