@@ -2157,9 +2157,9 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     ws_sum.sheet_view.showGridLines = True
-    ws_sum["A1"] = "DAVIES PAINTS INDONESIA — SS EVENT SALES & INCENTIVE REPORT"
+    ws_sum["A1"] = "DAVIES PAINTS INDONESIA | SS EVENT SALES & INCENTIVE REPORT"
     ws_sum["A1"].font = Font(name="Plus Jakarta Sans", size=14, bold=True, color=DARK)
-    ws_sum["A2"] = f"Reporting Period: {period_label} | Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    ws_sum["A2"] = f"Reporting Period: {period_label} | Export Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
     ws_sum["A2"].font = Font(name="Plus Jakarta Sans", size=10, italic=True, color=DEEP_TEAL)
 
     # Editable Incentive Scheme Parameters Block (Rows 4-6)
@@ -2167,9 +2167,6 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
     def_t_med = float(inc_df["Target Medium"].iloc[0] / max(1, num_months)) if not inc_df.empty else 375.0
     def_r_prem = float(inc_df["Rate Prem (Rp/L)"].iloc[0]) if (not inc_df.empty and "Rate Prem (Rp/L)" in inc_df.columns) else 2500.0
     def_r_med = float(inc_df["Rate Med (Rp/L)"].iloc[0]) if (not inc_df.empty and "Rate Med (Rp/L)" in inc_df.columns) else 1000.0
-
-    ws_sum["A4"] = "EDITABLE INCENTIVE SCHEME PARAMETERS (Edit yellow cells to recalculate automatically)"
-    ws_sum["A4"].font = Font(name="Plus Jakarta Sans", size=10, bold=True, color=DEEP_TEAL)
 
     param_headers = [
         ("A5", "Monthly Target Premium (L/Kg)", "A6", def_t_prem, "#,##0"),
@@ -2191,7 +2188,7 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
         vc.value = val_num
         vc.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color=DARK)
         vc.fill = PatternFill("solid", fgColor=INPUT_BG)
-        vc.alignment = Alignment(horizontal="right", vertical="center")
+        vc.alignment = Alignment(horizontal="center", vertical="center")
         vc.number_format = num_fmt
         vc.border = Border(left=thin, right=thin, top=thin, bottom=med)
 
@@ -2201,13 +2198,13 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
     ws_sum["G5"].alignment = Alignment(horizontal="center", vertical="center")
     ws_sum["G5"].border = bdr
 
-    ws_sum["G6"] = "Independent Tier: Achieve >= Min. Threshold on Premium OR Medium (no need to achieve both)"
+    ws_sum["G6"] = "Achieve >= Min. Threshold on Premium OR Medium"
     ws_sum["G6"].font = Font(name="Plus Jakarta Sans", size=9, italic=True, color=DARK)
     ws_sum["G6"].fill = PatternFill("solid", fgColor=MINT)
     ws_sum["G6"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws_sum["G6"].border = bdr
-    ws_sum.row_dimensions[5].height = 24
-    ws_sum.row_dimensions[6].height = 24
+    ws_sum.row_dimensions[5].height = 57
+    ws_sum.row_dimensions[6].height = 57
 
     headers = [
         "PIC Name", "Area", "Base Salary (Rp)",
@@ -2732,7 +2729,7 @@ st.markdown(
     '<h1>SS Event Sales, Incentive & E-Wallet Voucher Hub</h1>'
     '<p>Daily sales monitoring, Partner POS reconciliation, PIC incentive engine & digital voucher security tracker.</p>'
     '</div>'
-    '<div class="header-pill">Auto-Compile & Voucher Security Engine</div>'
+    '<div class="header-pill">Auto Compile & Voucher Security</div>'
     '</div>',
     unsafe_allow_html=True
 )
@@ -2889,7 +2886,7 @@ if menu == "Dashboard Overview & Incentive":
                 sel_store = st.selectbox("Filter Store:", store_options)
 
             auto_scope_pics = st.checkbox(
-                "Auto-adjust quota to active PICs in selected period / store (e.g. 1,125 L/Kg when only 1 PIC was active)",
+                "Auto-adjust quota to active PICs in selected period / store",
                 value=True,
                 key="chk_auto_scope_pics"
             )
@@ -2980,7 +2977,7 @@ if menu == "Dashboard Overview & Incentive":
 
         st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-        render_hdr("PIC Achievement & Incentive Breakdown (Independent Per-Liter Tier Scheme)")
+        render_hdr("PIC Achievement & Incentive Breakdown")
         inc_agg_mode = st.selectbox("Summary Row Function:", ["Sum", "Average", "Min", "Max", "Count"], key="inc_agg_mode")
         inc_display = append_summary_row(
             inc_df,
@@ -3029,7 +3026,7 @@ if menu == "Dashboard Overview & Incentive":
             st.download_button(
                 "Export Sales & Incentive Report (.xlsx)",
                 data=xl_bytes,
-                file_name=f"SS_Event_Incentive_{period_label.replace(' ', '_')}.xlsx",
+                file_name=f"SS Event Incentive {period_label.replace(' ', '_')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True
@@ -3038,7 +3035,7 @@ if menu == "Dashboard Overview & Incentive":
             st.download_button(
                 "Export Incentive Summary (.csv)",
                 data=inc_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
-                file_name=f"Incentive_Summary_{period_label.replace(' ', '_')}.csv",
+                file_name=f"Incentive Summary {period_label.replace(' ', '_')}.csv",
                 mime="text/csv",
                 use_container_width=True
             )
@@ -3149,7 +3146,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
         with rc_top4:
             st.markdown(
                 f"<div style='padding-top:1.75rem;font-size:0.83rem;color:#41BDB5;font-weight:600;'>"
-                f"Active Rate: Rp {live_usd_rate:,.0f} = $1.00 USD | Booth & Uniform = Rp 0 (Office Covered)"
+                f"Active Rate: Rp {live_usd_rate:,.0f} = $1.00 USD"
                 f"</div>",
                 unsafe_allow_html=True
             )
@@ -3223,8 +3220,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
         # Cost Structure Breakdown Mini-Summary
         render_hdr("Monthly & Area Event P&L and ROI Matrix (IDR & USD)")
         st.caption(
-            "Includes **Base Salary**, **PIC Incentive**, **Vehicle Service (default Rp 150.000/mo)**, and **E-Wallet Vouchers (Paid + Pending)**. "
-            "Booth rental and uniforms are excluded (Rp 0) per operational policy."
+            "Includes **Base Salary**, **PIC Incentive**, **Vehicle Service (default Rp 150.000/mo)**, and **E-Wallet Vouchers (Paid + Pending)**."
         )
 
         sum_c1, sum_c2 = st.columns([1.1, 2.9])
@@ -3850,7 +3846,7 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
 elif menu == "Filter Transactions & Export":
     render_hdr("Sales Transaction Explorer & Customer Voucher Payout View")
     include_pos_extra = st.checkbox(
-        "Include unsubmitted Partner POS rows (POS receipts not yet entered in Store Form — may take 1-2s on large POS exports)",
+        "Include unsubmitted Partner POS rows (POS receipts not yet entered in Store Form. May take 1-2s on large POS exports)",
         value=False,
         key="chk_include_unsubmitted_pos"
     )
@@ -4312,7 +4308,7 @@ elif menu == "Master PIC, Area Salary & Rules":
     with col_m2:
         with st.container(border=True):
             st.markdown("#### 3. Global Incentive Scheme Defaults (Editable)")
-            st.caption("Independent Tier Rule: Achieving >= Min. Threshold on Premium OR Medium unlocks per-liter payout for that tier.")
+            st.caption("Achieving >= Min. Threshold on Premium OR Medium unlocks per-liter payout for that tier.")
             sc1, sc2 = st.columns(2)
             with sc1:
                 new_def_t_prem = st.number_input("Default Target Premium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_premium"].iloc[0]) if not pic_df.empty else 750.0, step=25.0, format="%.0f", key="in_def_t_prem")
