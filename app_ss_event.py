@@ -2720,21 +2720,6 @@ def fmt_idr(val):
     return f"Rp {val:,.0f}".replace(",", ".")
 
 # ==============================================================================
-# HEADER & SIDEBAR NAVIGATION
-# ==============================================================================
-st.markdown(
-    '<div class="main-header">'
-    '<div>'
-    '<div class="brand-kicker">DAVIES PAINTS INDONESIA</div>'
-    '<h1>SS Event Sales, Incentive & E-Wallet Voucher Hub</h1>'
-    '<p>Daily sales monitoring, Partner POS reconciliation, PIC incentive engine & digital voucher security tracker.</p>'
-    '</div>'
-    '<div class="header-pill">Auto Compile & Voucher Security</div>'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-# ==============================================================================
 # ROLE-BASED ACCESS GATE (OPTIONAL VIA STREAMLIT SECRETS FOR CLOUD DEPLOYMENT)
 # ==============================================================================
 def check_access_role():
@@ -2756,7 +2741,13 @@ def check_access_role():
     if st.session_state.get("auth_role") in ("Admin", "Viewer"):
         return st.session_state["auth_role"]
 
-    st.markdown("<div style='height:1.2rem;'></div>", unsafe_allow_html=True)
+    st.markdown(
+        "<style>"
+        "section[data-testid='stSidebar'], button[data-testid='collapsedControl'] {display: none !important;}"
+        ".block-container {padding-top: 6rem !important;}"
+        "</style>",
+        unsafe_allow_html=True
+    )
     _, mid_col, _ = st.columns([1.1, 1.4, 1.1])
     with mid_col:
         with st.container(border=True):
@@ -2775,6 +2766,22 @@ def check_access_role():
     st.stop()
 
 user_role = check_access_role()
+
+# ==============================================================================
+# HEADER & SIDEBAR NAVIGATION
+# ==============================================================================
+st.markdown(
+    '<div class="main-header">'
+    '<div>'
+    '<div class="brand-kicker">DAVIES PAINTS INDONESIA</div>'
+    '<h1>SS Event Sales, Incentive & E-Wallet Voucher Hub</h1>'
+    '<p>Daily sales monitoring, Partner POS reconciliation, PIC incentive engine & digital voucher security tracker.</p>'
+    '</div>'
+    '<div class="header-pill">Auto Compile & Voucher Security</div>'
+    '</div>',
+    unsafe_allow_html=True
+)
+
 tx_all, sal_df, pic_df, tier_df, rules_df, voucher_all, cost_df, usd_rate_db, def_service_db, min_achv_pct_db = load_all_tables()
 
 pending_vc = pd.DataFrame()
@@ -4374,5 +4381,5 @@ elif menu == "Master PIC, Area Salary & Rules":
             conn.commit()
             conn.close()
             st.cache_data.clear()
-            st.toast("Master PIC roster updated!", icon="✅")
+            st.toast("Master PIC roster saved!", icon="✅")
             st.rerun()
