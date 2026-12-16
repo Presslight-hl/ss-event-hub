@@ -2763,7 +2763,7 @@ def check_access_role():
     _, mid_col, _ = st.columns([1.1, 1.4, 1.1])
     with mid_col:
         with st.container(border=True):
-            st.markdown("### SS Event Portal — Access Verification")
+            st.markdown("### SS Event Portal Access Verification")
             st.caption("Enter your access PIN to view live sales, ROI reports, or manage payouts.")
             entered_pin = st.text_input("Access PIN:", type="password", placeholder="Enter PIN...")
             if st.button("Unlock Portal", type="primary", use_container_width=True):
