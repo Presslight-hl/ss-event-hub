@@ -267,18 +267,6 @@ def db_to_sql(df, table_name, conn, if_exists="append", index=False):
 # ==============================================================================
 # HELPER FUNCTIONS: PARSING, PRODUCT NORMALIZATION & DATABASE ENGINE
 # ==============================================================================
-def normalize_store_name(val):
-    if pd.isna(val):
-        return ""
-    raw = str(val).strip()
-    if raw in ("", "-", "nan", "None", "NaN", "NAN", "NONE"):
-        return ""
-    # Collapse extra spaces & standardize uppercase so Mitra10 IMAM BONJOL == MITRA10 IMAM BONJOL
-    u = re.sub(r"\s+", " ", raw).upper().strip()
-    # Unify spacing variations like "MITRA 10" -> "MITRA10"
-    u = re.sub(r"\bMITRA\s+10\b", "MITRA10", u)
-    return u
-
 def clean_phone(val):
     if pd.isna(val):
         return ""
@@ -568,6 +556,8 @@ def init_db():
             area_name TEXT NOT NULL,
             target_premium REAL NOT NULL DEFAULT 750,
             target_medium REAL NOT NULL DEFAULT 375,
+            rate_premium REAL NOT NULL DEFAULT 2500,
+            rate_medium REAL NOT NULL DEFAULT 1000,
             active_status TEXT NOT NULL DEFAULT 'Active',
             sales_aliases TEXT DEFAULT '',
             active_from TEXT DEFAULT '',
@@ -579,6 +569,10 @@ def init_db():
         conn.execute("ALTER TABLE pic_master ADD COLUMN active_from TEXT DEFAULT ''")
     if "active_to" not in pic_cols_now:
         conn.execute("ALTER TABLE pic_master ADD COLUMN active_to TEXT DEFAULT ''")
+    if "rate_premium" not in pic_cols_now:
+        conn.execute("ALTER TABLE pic_master ADD COLUMN rate_premium REAL NOT NULL DEFAULT 2500")
+    if "rate_medium" not in pic_cols_now:
+        conn.execute("ALTER TABLE pic_master ADD COLUMN rate_medium REAL NOT NULL DEFAULT 1000")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS incentive_tiers (
             tier_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -640,6 +634,12 @@ def init_db():
         conn.execute("INSERT INTO app_settings (setting_key, setting_value) VALUES ('usd_rate', '17500')")
     if conn.execute("SELECT COUNT(*) FROM app_settings WHERE setting_key = 'default_service_rp'").fetchone()[0] == 0:
         conn.execute("INSERT INTO app_settings (setting_key, setting_value) VALUES ('default_service_rp', '150000')")
+    if conn.execute("SELECT COUNT(*) FROM app_settings WHERE setting_key = 'default_rate_premium'").fetchone()[0] == 0:
+        conn.execute("INSERT INTO app_settings (setting_key, setting_value) VALUES ('default_rate_premium', '2500')")
+    if conn.execute("SELECT COUNT(*) FROM app_settings WHERE setting_key = 'default_rate_medium'").fetchone()[0] == 0:
+        conn.execute("INSERT INTO app_settings (setting_key, setting_value) VALUES ('default_rate_medium', '1000')")
+    if conn.execute("SELECT COUNT(*) FROM app_settings WHERE setting_key = 'min_achv_pct'").fetchone()[0] == 0:
+        conn.execute("INSERT INTO app_settings (setting_key, setting_value) VALUES ('min_achv_pct', '100')")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS event_cost_ledger (
@@ -663,10 +663,10 @@ def init_db():
 
     if conn.execute("SELECT COUNT(*) FROM pic_master").fetchone()[0] == 0:
         conn.executemany(
-            "INSERT INTO pic_master (pic_name, area_name, target_premium, target_medium, active_status, sales_aliases, active_from, active_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO pic_master (pic_name, area_name, target_premium, target_medium, rate_premium, rate_medium, active_status, sales_aliases, active_from, active_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                ("Sutu Nur Oktaviani", "SS EVENT JABO", 750.0, 375.0, "Active", "SITI NUR OKTAVIA,SUTU NUR OKTAVIANI", "2026-10", ""),
-                ("Risma Estriyana Clara Putri", "SS EVENT BALI", 750.0, 375.0, "Active", "RISMA ESTRIYANA CLARA PUTRI", "2026-10", ""),
+                ("Sutu Nur Oktaviani", "SS EVENT JABO", 750.0, 375.0, 2500.0, 1000.0, "Active", "SITI NUR OKTAVIA,SUTU NUR OKTAVIANI", "2026-10", ""),
+                ("Risma Estriyana Clara Putri", "SS EVENT BALI", 750.0, 375.0, 2500.0, 1000.0, "Active", "RISMA ESTRIYANA CLARA PUTRI", "2026-10", ""),
             ]
         )
     # Auto-backfill active_from (Join Month) from each PIC's earliest sales transaction if blank
@@ -748,20 +748,14 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_date ON voucher_claims(claim_date);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_merchant ON voucher_claims(merchant);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_rcpt ON voucher_claims(receipt_norm);")
-    conn.execute("UPDATE sales_transactions SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
-    conn.execute("UPDATE voucher_claims SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
-    conn.execute("UPDATE partner_pos_sales SET store_name = UPPER(TRIM(REPLACE(store_name, 'MITRA 10', 'MITRA10'))) WHERE store_name IS NOT NULL AND TRIM(store_name) != ''")
     conn.commit()
     conn.close()
 
-@st.cache_resource(show_spinner=False)
-def _init_db_once(cloud_active: bool):
+def ensure_db_initialized():
     init_db()
     return True
 
-def ensure_db_initialized():
-    return _init_db_once(is_cloud_db_active())
-
+ensure_db_initialized()
 
 # ==============================================================================
 # VOUCHER CALCULATION & SECURITY FRAUD DETECTION ENGINE
@@ -941,8 +935,8 @@ def ingest_voucher_files(uploaded_files, mode="append"):
     ensure_db_initialized()
     conn = get_db_conn()
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
-    sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-    pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+    sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+    pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
 
     parts = []
     for uf in uploaded_files:
@@ -977,7 +971,7 @@ def ingest_voucher_files(uploaded_files, mode="append"):
         df["receipt_link"] = pick(["Bukti Foto Struk", "Receipt Link", "Bukti Struk", "receipt_link"]).fillna("").astype(str).str.strip()
         st1 = pick(["Nama Store", "Store Name", "Toko", "store_name"]).fillna("").astype(str).str.strip()
         st2 = pick(["Nama Store 2"]).fillna("").astype(str).str.strip()
-        df["store_name"] = pd.Series(np.where(st1 != "", st1, st2), index=raw.index).apply(normalize_store_name)
+        df["store_name"] = np.where(st1 != "", st1, st2)
 
         df["receipt_no"] = pick(["Receipt No", "No Receipt", "No. Receipt", "No Struk", "receipt_no"]).fillna("").astype(str).str.strip()
         df["receipt_norm"] = df["receipt_no"].apply(normalize_receipt_no)
@@ -1098,7 +1092,7 @@ def build_partner_pos_lookup(partner_files):
             "qty_num": pd.to_numeric(s_qty, errors="coerce").fillna(1.0) if s_qty is not None else 1.0,
             "tx_date": dt_parsed.dt.strftime("%Y-%m-%d").fillna(""),
             "tx_month": dt_parsed.dt.strftime("%Y-%m").fillna(""),
-            "store_name": s_store.apply(normalize_store_name) if s_store is not None else "",
+            "store_name": s_store.fillna("").astype(str).str.strip() if s_store is not None else "",
             "item_code": s_icode.fillna("").astype(str).str.strip() if s_icode is not None else "",
             "tier_raw": s_tier.fillna("").astype(str).str.strip() if s_tier is not None else "",
             "vol_raw": pd.to_numeric(s_vol, errors="coerce") if s_vol is not None else np.nan,
@@ -1370,7 +1364,7 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
         df["tx_month"] = ts_parsed.dt.strftime("%Y-%m").fillna("")
 
         df["pic_name"] = pick(["Name", "Nama PIC", "PIC", "pic_name"]).fillna("").astype(str).str.strip()
-        df["store_name"] = pick(["Store Name", "Store", "Toko", "store_name"]).apply(normalize_store_name)
+        df["store_name"] = pick(["Store Name", "Store", "Toko", "store_name"]).fillna("").astype(str).str.strip()
         df["customer_name"] = pick(["Customer Name", "Customer", "Nama Customer", "customer_name"]).fillna("").astype(str).str.strip()
         df["customer_email"] = pick(["Customer Email", "Email", "customer_email"]).fillna("").astype(str).str.strip()
         df["customer_phone"] = pick(["Customer Number", "Phone", "No HP", "customer_phone"]).apply(clean_phone)
@@ -1472,15 +1466,15 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
                     )
                     upd_ex_cnt += 1
         if to_insert:
-            db_to_sql(pd.DataFrame(to_insert), "sales_transactions", conn, if_exists="append", index=False)
+            pd.DataFrame(to_insert).to_sql("sales_transactions", conn, if_exists="append", index=False)
             added_cnt = len(to_insert)
 
     # Also refresh voucher claims in case newly imported sales fill missing sales_include_rp
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
     vc_df = db_read_sql("SELECT * FROM voucher_claims", conn)
     if not vc_df.empty:
-        all_sales_now = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-        all_pos_now = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+        all_sales_now = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+        all_pos_now = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
         recomp = recompute_voucher_security_and_values(vc_df, rules_df, sales_df=all_sales_now, partner_pos_df=all_pos_now)
         conn.execute("DELETE FROM voucher_claims")
         db_to_sql(recomp, "voucher_claims", conn, if_exists="append", index=False)
@@ -1527,30 +1521,18 @@ def deduplicate_sales_table(conn):
 
     return deduped.sort_values(["tx_date", "tx_timestamp"], ascending=[False, False]).reset_index(drop=True)
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def load_all_tables():
     ensure_db_initialized()
     conn = get_db_conn()
-    queries = [
-        "SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC",
-        "SELECT * FROM area_salaries ORDER BY area_name",
-        "SELECT * FROM pic_master ORDER BY area_name, pic_name",
-        "SELECT * FROM incentive_tiers ORDER BY min_achv ASC",
-        "SELECT * FROM voucher_rules ORDER BY effective_from ASC",
-        "SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC",
-        "SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC",
-        "SELECT setting_key, setting_value FROM app_settings",
-    ]
-    if conn.is_cloud:
-        for q in queries:
-            conn.queue_stmt(q, None)
-        res_batch = conn.flush()
-        dfs = [pd.DataFrame(rows, columns=cols) for (cols, rows, _) in res_batch]
-        tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, settings_df = dfs
-    else:
-        tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, settings_df = [
-            db_read_sql(q, conn) for q in queries
-        ]
+    tx_df = pd.read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
+    sal_df = db_read_sql("SELECT * FROM area_salaries ORDER BY area_name", conn)
+    pic_df = pd.read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
+    tier_df = db_read_sql("SELECT * FROM incentive_tiers ORDER BY min_achv ASC", conn)
+    rules_df = db_read_sql("SELECT * FROM voucher_rules ORDER BY effective_from ASC", conn)
+    voucher_df = db_read_sql("SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC", conn)
+    cost_df = pd.read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
+    settings_df = pd.read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
     conn.close()
     s_map = dict(zip(settings_df["setting_key"], settings_df["setting_value"])) if not settings_df.empty else {}
     if not pic_df.empty:
@@ -1567,26 +1549,23 @@ def load_all_tables():
                     pic_df.at[idx, "active_from"] = m_tx[0] if m_tx else "2026-10"
                 else:
                     pic_df.at[idx, "active_from"] = "2026-10"
-    if not tx_df.empty and "store_name" in tx_df.columns:
-        tx_df["store_name"] = tx_df["store_name"].apply(normalize_store_name)
-    if not voucher_df.empty and "store_name" in voucher_df.columns:
-        voucher_df["store_name"] = voucher_df["store_name"].apply(normalize_store_name)
+    if not pic_df.empty:
+        if "rate_premium" not in pic_df.columns:
+            pic_df["rate_premium"] = float(s_map.get("default_rate_premium", 2500.0))
+        else:
+            pic_df["rate_premium"] = pd.to_numeric(pic_df["rate_premium"], errors="coerce").fillna(float(s_map.get("default_rate_premium", 2500.0)))
+        if "rate_medium" not in pic_df.columns:
+            pic_df["rate_medium"] = float(s_map.get("default_rate_medium", 1000.0))
+        else:
+            pic_df["rate_medium"] = pd.to_numeric(pic_df["rate_medium"], errors="coerce").fillna(float(s_map.get("default_rate_medium", 1000.0)))
     usd_rate = float(s_map.get("usd_rate", 17500.0))
     def_service = float(s_map.get("default_service_rp", 150000.0))
-    return tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, usd_rate, def_service
+    min_achv_pct = float(s_map.get("min_achv_pct", 100.0))
+    return tx_df, sal_df, pic_df, tier_df, rules_df, voucher_df, cost_df, usd_rate, def_service, min_achv_pct
 
-def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df, num_months=1):
-    sal_map = dict(zip(sal_df["area_name"], sal_df["base_salary"]))
-    tiers_sorted = tier_df.sort_values("min_achv", ascending=True).reset_index(drop=True)
-
-    def lookup_tier(ratio):
-        pct = 0.0
-        lbl = "< 80%"
-        for _, tr in tiers_sorted.iterrows():
-            if ratio >= float(tr["min_achv"]):
-                pct = float(tr["incentive_pct"])
-                lbl = str(tr["tier_label"])
-        return pct, lbl
+def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df=None, num_months=1, min_achv_pct=100.0):
+    sal_map = dict(zip(sal_df["area_name"], sal_df["base_salary"])) if sal_df is not None and not sal_df.empty else {}
+    min_ratio = float(min_achv_pct) / 100.0
 
     rows = []
     for _, p in pic_df.iterrows():
@@ -1596,6 +1575,8 @@ def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df, num_months=1):
         t_prem = float(p["target_premium"]) * num_months
         t_med = float(p["target_medium"]) * num_months
         t_tot = t_prem + t_med
+        r_prem = float(p.get("rate_premium", 2500.0) or 2500.0)
+        r_med = float(p.get("rate_medium", 1000.0) or 1000.0)
 
         aliases = {official_name.upper()}
         for a in str(p.get("sales_aliases", "")).split(","):
@@ -1613,9 +1594,25 @@ def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df, num_months=1):
         rev_rp = float(p_tx["sales_rp"].sum()) if not p_tx.empty else 0.0
         rcpt_cnt = int(len(p_tx))
 
-        ratio = (achv_tot / t_tot) if t_tot > 0 else 0.0
-        inc_pct, tier_lbl = lookup_tier(ratio)
-        inc_rp = round(base_sal * inc_pct, 0)
+        prem_ratio = (achv_prem / t_prem) if t_prem > 0 else 0.0
+        med_ratio = (achv_med / t_med) if t_med > 0 else 0.0
+        tot_ratio = (achv_tot / t_tot) if t_tot > 0 else 0.0
+
+        prem_qual = (t_prem > 0) and (prem_ratio + 1e-9 >= min_ratio)
+        med_qual = (t_med > 0) and (med_ratio + 1e-9 >= min_ratio)
+
+        inc_prem_rp = round(achv_prem * r_prem, 0) if prem_qual else 0.0
+        inc_med_rp = round(achv_med * r_med, 0) if med_qual else 0.0
+        inc_rp = inc_prem_rp + inc_med_rp
+
+        if prem_qual and med_qual:
+            status_lbl = f"Both Achieved (>= {min_achv_pct:.0f}%)"
+        elif prem_qual:
+            status_lbl = f"Premium Achieved (>= {min_achv_pct:.0f}%)"
+        elif med_qual:
+            status_lbl = f"Medium Achieved (>= {min_achv_pct:.0f}%)"
+        else:
+            status_lbl = f"Below Target (< {min_achv_pct:.0f}%)"
 
         rows.append({
             "PIC Name": official_name,
@@ -1623,16 +1620,21 @@ def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df, num_months=1):
             "Base Salary (Rp)": base_sal,
             "Target Premium": t_prem,
             "Achv Premium": achv_prem,
+            "Prem Achv (%)": round(prem_ratio * 100.0, 1),
+            "Rate Prem (Rp/L)": r_prem,
+            "Inc Premium (Rp)": inc_prem_rp,
             "Target Medium": t_med,
             "Achv Medium": achv_med,
+            "Med Achv (%)": round(med_ratio * 100.0, 1),
+            "Rate Med (Rp/L)": r_med,
+            "Inc Medium (Rp)": inc_med_rp,
             "Total Target (L/Kg)": t_tot,
             "Total Achv (L/Kg)": achv_tot,
-            "Achievement (%)": round(ratio * 100.0, 1),
-            "Incentive (%)": round(inc_pct * 100.0, 0),
-            "Incentive (Rp)": inc_rp,
+            "Total Achv (%)": round(tot_ratio * 100.0, 1),
+            "Total Incentive (Rp)": inc_rp,
             "Total Revenue (Rp)": rev_rp,
             "Receipts": rcpt_cnt,
-            "Incentive Status": f"{tier_lbl} ({int(inc_pct*100)}%)"
+            "Incentive Status": status_lbl
         })
 
     return pd.DataFrame(rows)
@@ -1793,7 +1795,7 @@ def build_unified_filter_transactions(tx_df, voucher_df, pic_df, include_unsubmi
         "tx_id": "POS-" + pos_unsubmitted["pos_id"].str[:10].str.upper(),
         "tx_date": pos_unsubmitted["tx_date"].fillna("").astype(str).str.strip(),
         "tx_month": pos_unsubmitted["tx_month"].fillna("").astype(str).str.strip(),
-        "store_name": pos_unsubmitted["store_name"].apply(normalize_store_name),
+        "store_name": pos_unsubmitted["store_name"].fillna("").astype(str).str.strip(),
         "item_code": pos_unsubmitted["item_code"].fillna("").astype(str).str.strip(),
         "product": pos_unsubmitted["item_raw"].fillna("").astype(str).str.strip(),
         "color_code": "-",
@@ -1880,7 +1882,7 @@ def map_store_to_area(store_name, pic_name, pic_df):
         return "SS EVENT BALI"
     return "SS EVENT JABO"
 
-def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_df, usd_rate, default_service_rp):
+def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_df, usd_rate, default_service_rp, min_achv_pct=100.0):
     """
     Computes Month x Area Event ROI breakdown combining:
     - Gross Sales Revenue & Volume (Premium + Medium)
@@ -1978,9 +1980,9 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
                     area_pics = matched_p
 
         if not area_pics.empty:
-            inc_sub = compute_incentive_summary(sub_tx, sal_df, area_pics, tier_df, num_months=1)
+            inc_sub = compute_incentive_summary(sub_tx, sal_df, area_pics, tier_df, num_months=1, min_achv_pct=min_achv_pct)
             base_sal_rp = float(inc_sub["Base Salary (Rp)"].sum())
-            incentive_rp = float(inc_sub["Incentive (Rp)"].sum())
+            incentive_rp = float(inc_sub["Total Incentive (Rp)"].sum())
             active_pic_cnt = int(len(area_pics))
         elif all_area_pics.empty and gross_rp > 0:
             # Fallback only if area has no PIC registered in Master PIC at all, yet has sales
@@ -2137,15 +2139,17 @@ def build_roi_excel_bytes(roi_df, sku_df, usd_rate):
 # ==============================================================================
 # STYLED EXCEL (.XLSX) REPORT BUILDERS
 # ==============================================================================
-def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label):
+def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, min_achv_pct=100.0, num_months=1):
     wb = openpyxl.Workbook()
     ws_sum = wb.active
     ws_sum.title = "Incentive Summary"
 
     TEAL = "41BDB5"
     DEEP_TEAL = "3D92A1"
+    MINT = "DBFFFB"
     DARK = "231F20"
     BORDER_C = "D5E2E4"
+    INPUT_BG = "FFFDF0"
     thin = Side(style="thin", color=BORDER_C)
     med = Side(style="medium", color=TEAL)
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -2156,8 +2160,61 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label):
     ws_sum["A2"] = f"Reporting Period: {period_label} | Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
     ws_sum["A2"].font = Font(name="Plus Jakarta Sans", size=10, italic=True, color=DEEP_TEAL)
 
-    headers = list(inc_df.columns)
-    start_row = 4
+    # Editable Incentive Scheme Parameters Block (Rows 4-6)
+    def_t_prem = float(inc_df["Target Premium"].iloc[0] / max(1, num_months)) if not inc_df.empty else 750.0
+    def_t_med = float(inc_df["Target Medium"].iloc[0] / max(1, num_months)) if not inc_df.empty else 375.0
+    def_r_prem = float(inc_df["Rate Prem (Rp/L)"].iloc[0]) if (not inc_df.empty and "Rate Prem (Rp/L)" in inc_df.columns) else 2500.0
+    def_r_med = float(inc_df["Rate Med (Rp/L)"].iloc[0]) if (not inc_df.empty and "Rate Med (Rp/L)" in inc_df.columns) else 1000.0
+
+    ws_sum["A4"] = "EDITABLE INCENTIVE SCHEME PARAMETERS (Edit yellow cells to recalculate automatically)"
+    ws_sum["A4"].font = Font(name="Plus Jakarta Sans", size=10, bold=True, color=DEEP_TEAL)
+
+    param_headers = [
+        ("A5", "Monthly Target Premium (L/Kg)", "A6", def_t_prem, "#,##0"),
+        ("B5", "Monthly Target Medium (L/Kg)", "B6", def_t_med, "#,##0"),
+        ("C5", "Incentive Rate Premium (Rp/L)", "C6", def_r_prem, "#,##0"),
+        ("D5", "Incentive Rate Medium (Rp/L)", "D6", def_r_med, "#,##0"),
+        ("E5", "Min. Achievement Threshold", "E6", float(min_achv_pct) / 100.0, "0.0%"),
+        ("F5", "Period Multiplier (Months)", "F6", int(max(1, num_months)), "#,##0"),
+    ]
+    for lbl_cell, lbl_txt, val_cell, val_num, num_fmt in param_headers:
+        lc = ws_sum[lbl_cell]
+        lc.value = lbl_txt
+        lc.font = Font(name="Plus Jakarta Sans", size=9, bold=True, color="FFFFFF")
+        lc.fill = PatternFill("solid", fgColor=DEEP_TEAL)
+        lc.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        lc.border = bdr
+
+        vc = ws_sum[val_cell]
+        vc.value = val_num
+        vc.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color=DARK)
+        vc.fill = PatternFill("solid", fgColor=INPUT_BG)
+        vc.alignment = Alignment(horizontal="right", vertical="center")
+        vc.number_format = num_fmt
+        vc.border = Border(left=thin, right=thin, top=thin, bottom=med)
+
+    ws_sum["G5"] = "Qualification Rule"
+    ws_sum["G5"].font = Font(name="Plus Jakarta Sans", size=9, bold=True, color="FFFFFF")
+    ws_sum["G5"].fill = PatternFill("solid", fgColor=DEEP_TEAL)
+    ws_sum["G5"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_sum["G5"].border = bdr
+
+    ws_sum["G6"] = "Independent Tier: Achieve >= Min. Threshold on Premium OR Medium (no need to achieve both)"
+    ws_sum["G6"].font = Font(name="Plus Jakarta Sans", size=9, italic=True, color=DARK)
+    ws_sum["G6"].fill = PatternFill("solid", fgColor=MINT)
+    ws_sum["G6"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    ws_sum["G6"].border = bdr
+    ws_sum.row_dimensions[5].height = 24
+    ws_sum.row_dimensions[6].height = 24
+
+    headers = [
+        "PIC Name", "Area", "Base Salary (Rp)",
+        "Target Premium", "Achv Premium", "Prem Achv (%)", "Rate Prem (Rp/L)", "Inc Premium (Rp)",
+        "Target Medium", "Achv Medium", "Med Achv (%)", "Rate Med (Rp/L)", "Inc Medium (Rp)",
+        "Total Target (L/Kg)", "Total Achv (L/Kg)", "Total Achv (%)",
+        "Total Incentive (Rp)", "Total Revenue (Rp)", "Receipts", "Incentive Status"
+    ]
+    start_row = 8
     for col_idx, h in enumerate(headers, start=1):
         cell = ws_sum.cell(row=start_row, column=col_idx, value=h)
         cell.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color="FFFFFF")
@@ -2166,30 +2223,94 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label):
         cell.border = Border(left=thin, right=thin, top=med, bottom=med)
     ws_sum.row_dimensions[start_row].height = 28
 
-    for r_idx, row in inc_df.iterrows():
-        excel_r = start_row + 1 + r_idx
-        for c_idx, h in enumerate(headers, start=1):
-            val = row[h]
-            cell = ws_sum.cell(row=excel_r, column=c_idx, value=val)
-            cell.font = Font(name="Plus Jakarta Sans", size=10, color=DARK)
+    for idx_i, (_, row) in enumerate(inc_df.iterrows()):
+        r = start_row + 1 + idx_i
+        row_vals = [
+            row.get("PIC Name", ""),
+            row.get("Area", ""),
+            float(row.get("Base Salary (Rp)", 0.0)),
+            "=$A$6*$F$6",
+            float(row.get("Achv Premium", 0.0)),
+            f"=IF(D{r}>0,E{r}/D{r},0)",
+            "=$C$6",
+            f"=IF(F{r}>=$E$6,ROUND(E{r}*G{r},0),0)",
+            "=$B$6*$F$6",
+            float(row.get("Achv Medium", 0.0)),
+            f"=IF(I{r}>0,J{r}/I{r},0)",
+            "=$D$6",
+            f"=IF(K{r}>=$E$6,ROUND(J{r}*L{r},0),0)",
+            f"=D{r}+I{r}",
+            f"=E{r}+J{r}",
+            f"=IF(N{r}>0,O{r}/N{r},0)",
+            f"=H{r}+M{r}",
+            float(row.get("Total Revenue (Rp)", 0.0)),
+            int(row.get("Receipts", 0)),
+            f'=IF(AND(F{r}>=$E$6,K{r}>=$E$6),"Both Achieved",IF(F{r}>=$E$6,"Premium Achieved",IF(K{r}>=$E$6,"Medium Achieved","Below Target")))',
+        ]
+        for c_idx, (h, val) in enumerate(zip(headers, row_vals), start=1):
+            cell = ws_sum.cell(row=r, column=c_idx, value=val)
+            cell.font = Font(name="Plus Jakarta Sans", size=10, color=DARK, bold=(h == "Total Incentive (Rp)"))
             cell.border = bdr
-            if "(Rp)" in h:
+            if "(Rp)" in h or "(Rp/L)" in h:
                 cell.number_format = '#,##0'
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             elif "(%)" in h:
-                cell.number_format = '0.0"%"'
+                cell.number_format = '0.0%'
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-            elif isinstance(val, (int, float)):
+            elif h == "Receipts":
+                cell.number_format = '#,##0'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif isinstance(val, (int, float)) or h in ("Target Premium", "Target Medium", "Total Target (L/Kg)", "Total Achv (L/Kg)"):
                 cell.number_format = '#,##0.0'
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
-            if r_idx % 2 == 1:
+            if idx_i % 2 == 1:
                 cell.fill = PatternFill("solid", fgColor="F5FAFA")
 
+    if not inc_df.empty:
+        first_data_r = start_row + 1
+        last_data_r = start_row + len(inc_df)
+        tot_r = last_data_r + 1
+        for c_idx, h in enumerate(headers, start=1):
+            col_ltr = get_column_letter(c_idx)
+            cell = ws_sum.cell(row=tot_r, column=c_idx)
+            cell.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color=DARK)
+            cell.fill = PatternFill("solid", fgColor=MINT)
+            cell.border = Border(left=thin, right=thin, top=med, bottom=med)
+            if c_idx == 1:
+                cell.value = "TOTAL"
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            elif c_idx in (2, 7, 12, 20):
+                cell.value = "-"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif h == "Prem Achv (%)":
+                cell.value = f"=IF(D{tot_r}>0,E{tot_r}/D{tot_r},0)"
+                cell.number_format = '0.0%'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif h == "Med Achv (%)":
+                cell.value = f"=IF(I{tot_r}>0,J{tot_r}/I{tot_r},0)"
+                cell.number_format = '0.0%'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif h == "Total Achv (%)":
+                cell.value = f"=IF(N{tot_r}>0,O{tot_r}/N{tot_r},0)"
+                cell.number_format = '0.0%'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.value = f"=SUM({col_ltr}{first_data_r}:{col_ltr}{last_data_r})"
+                if "(Rp)" in h:
+                    cell.number_format = '#,##0'
+                elif h == "Receipts":
+                    cell.number_format = '#,##0'
+                else:
+                    cell.number_format = '#,##0.0'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+
     for col in ws_sum.columns:
-        max_len = max((len(str(c.value or "")) for c in col), default=12)
-        ws_sum.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 4, 14), 34)
+        col_idx = col[0].column
+        hdr_len = len(str(ws_sum.cell(row=start_row, column=col_idx).value or ""))
+        max_len = max([hdr_len] + [len(str(c.value or "")) for c in col[start_row:] if not str(c.value or "").startswith("=")], default=12)
+        ws_sum.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 14), 32)
 
     ws_tx = wb.create_sheet("Transactions")
     tx_cols = [
@@ -2363,9 +2484,6 @@ st.markdown("""
         font-size: 0.78rem;
         font-weight: 600;
     }
-    [data-testid="stHorizontalBlock"] {
-        gap: 0.85rem !important;
-    }
     .kpi-card {
         background: var(--dp-card-bg);
         border: 1px solid var(--dp-card-border);
@@ -2374,15 +2492,6 @@ st.markdown("""
         padding: 1.0rem 1.15rem;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
         height: 100%;
-    }
-    @media (max-width: 768px) {
-        [data-testid="stHorizontalBlock"] {
-            row-gap: 0.8rem !important;
-        }
-        .kpi-card {
-            margin-bottom: 0.45rem;
-            padding: 0.95rem 1.05rem;
-        }
     }
     .kpi-card.accent-deep { border-top-color: #3D92A1; }
     .kpi-card.accent-warn { border-top-color: #E5A93B; }
@@ -2667,7 +2776,7 @@ def check_access_role():
     st.stop()
 
 user_role = check_access_role()
-tx_all, sal_df, pic_df, tier_df, rules_df, voucher_all, cost_df, usd_rate_db, def_service_db = load_all_tables()
+tx_all, sal_df, pic_df, tier_df, rules_df, voucher_all, cost_df, usd_rate_db, def_service_db, min_achv_pct_db = load_all_tables()
 
 pending_vc = pd.DataFrame()
 if not voucher_all.empty:
@@ -2831,7 +2940,7 @@ if menu == "Dashboard Overview & Incentive":
                 if not act_only.empty:
                     pic_sub = act_only
 
-        inc_df = compute_incentive_summary(tx_f, sal_df, pic_sub, tier_df, num_months=num_months)
+        inc_df = compute_incentive_summary(tx_f, sal_df, pic_sub, tier_df, num_months=num_months, min_achv_pct=min_achv_pct_db)
 
         # Warn if there are PIC names in sales_transactions not mapped to any Master PIC
         mapped_aliases = set()
@@ -2853,8 +2962,8 @@ if menu == "Dashboard Overview & Incentive":
         tot_vol = tx_f["total_volume"].sum()
         tot_target = inc_df["Total Target (L/Kg)"].sum()
         overall_achv = (tot_vol / tot_target * 100.0) if tot_target > 0 else 0.0
-        tot_inc_rp = inc_df["Incentive (Rp)"].sum()
-        eligible_cnt = int((inc_df["Incentive (Rp)"] > 0).sum())
+        tot_inc_rp = inc_df["Total Incentive (Rp)"].sum()
+        eligible_cnt = int((inc_df["Total Incentive (Rp)"] > 0).sum())
 
         k1, k2, k3, k4 = st.columns(4)
         with k1:
@@ -2862,20 +2971,20 @@ if menu == "Dashboard Overview & Incentive":
         with k2:
             render_kpi("Total Volume Sold", f"{tot_vol:,.1f} L/Kg", badge=f"Target {tot_target:,.0f}", sub="Combined Premium + Medium volume", accent="accent-deep")
         with k3:
-            render_kpi("Target Achievement", f"{overall_achv:.1f}%", badge="80% Min. Threshold", sub="Actual volume vs assigned quota")
+            render_kpi("Target Achievement", f"{overall_achv:.1f}%", badge=f"{min_achv_pct_db:.0f}% Tier Threshold", sub="Independent Premium or Medium target")
         with k4:
-            sub_inc = f"{eligible_cnt} PIC Eligible (>=80% target)" if eligible_cnt > 0 else "No PIC reached 80% target yet"
+            sub_inc = f"{eligible_cnt} PIC Qualified (>= {min_achv_pct_db:.0f}% Prem or Med)" if eligible_cnt > 0 else f"No PIC reached {min_achv_pct_db:.0f}% tier target yet"
             render_kpi("Total Incentive Payout", fmt_idr(tot_inc_rp), badge=f"{eligible_cnt} PIC Eligible", sub=sub_inc)
 
         st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-        render_hdr("PIC Achievement & Incentive Breakdown (Area Salary Auto-Matched)")
+        render_hdr("PIC Achievement & Incentive Breakdown (Independent Per-Liter Tier Scheme)")
         inc_agg_mode = st.selectbox("Summary Row Function:", ["Sum", "Average", "Min", "Max", "Count"], key="inc_agg_mode")
         inc_display = append_summary_row(
             inc_df,
             mode=inc_agg_mode,
             label_col="PIC Name",
-            avg_cols=["Achievement (%)", "Incentive (%)"]
+            avg_cols=["Prem Achv (%)", "Med Achv (%)", "Total Achv (%)", "Rate Prem (Rp/L)", "Rate Med (Rp/L)"]
         )
         inc_event = st.dataframe(
             style_total_row(inc_display, len(inc_df)),
@@ -2890,26 +2999,31 @@ if menu == "Dashboard Overview & Incentive":
                 "Base Salary (Rp)": st.column_config.NumberColumn("Base Salary (Rp)", format="Rp %,d"),
                 "Target Premium": st.column_config.NumberColumn("Target Prem.", format="%.0f"),
                 "Achv Premium": st.column_config.NumberColumn("Achv Prem.", format="%.1f"),
+                "Prem Achv (%)": st.column_config.ProgressColumn("Prem Achv (%)", format="%.1f%%", min_value=0, max_value=120),
+                "Rate Prem (Rp/L)": st.column_config.NumberColumn("Rate Prem.", format="Rp %,d"),
+                "Inc Premium (Rp)": st.column_config.NumberColumn("Inc Prem. (Rp)", format="Rp %,d"),
                 "Target Medium": st.column_config.NumberColumn("Target Med.", format="%.0f"),
                 "Achv Medium": st.column_config.NumberColumn("Achv Med.", format="%.1f"),
+                "Med Achv (%)": st.column_config.ProgressColumn("Med Achv (%)", format="%.1f%%", min_value=0, max_value=120),
+                "Rate Med (Rp/L)": st.column_config.NumberColumn("Rate Med.", format="Rp %,d"),
+                "Inc Medium (Rp)": st.column_config.NumberColumn("Inc Med. (Rp)", format="Rp %,d"),
                 "Total Target (L/Kg)": st.column_config.NumberColumn("Total Target", format="%.0f"),
                 "Total Achv (L/Kg)": st.column_config.NumberColumn("Total Achv", format="%.1f"),
-                "Achievement (%)": st.column_config.ProgressColumn("Achv (%)", format="%.1f%%", min_value=0, max_value=120),
-                "Incentive (%)": st.column_config.NumberColumn("Incentive (%)", format="%.0f%%"),
-                "Incentive (Rp)": st.column_config.NumberColumn("Incentive (Rp)", format="Rp %,d"),
+                "Total Achv (%)": st.column_config.NumberColumn("Total Achv (%)", format="%.1f%%"),
+                "Total Incentive (Rp)": st.column_config.NumberColumn("Total Incentive (Rp)", format="Rp %,d"),
                 "Total Revenue (Rp)": st.column_config.NumberColumn("Total Revenue (Rp)", format="Rp %,d"),
                 "Receipts": st.column_config.NumberColumn("Receipts", format="%d"),
                 "Incentive Status": st.column_config.TextColumn("Status", width="medium"),
             }
         )
         sel_inc_rows = [i for i in inc_event.selection.rows if i < len(inc_df)]
-        inc_num_cols = ["Total Revenue (Rp)", "Total Achv (L/Kg)", "Total Target (L/Kg)", "Incentive (Rp)", "Base Salary (Rp)", "Achievement (%)"]
+        inc_num_cols = ["Total Revenue (Rp)", "Total Achv (L/Kg)", "Achv Premium", "Achv Medium", "Total Incentive (Rp)", "Inc Premium (Rp)", "Inc Medium (Rp)", "Base Salary (Rp)"]
         render_selection_inspector(inc_df, sel_inc_rows, inc_num_cols, "Total Revenue (Rp)", "inc_sel")
 
         tx_f_enriched = enrich_transactions_with_vouchers(tx_f, voucher_all)
         ex_c1, ex_c2, _ = st.columns([1.25, 1.25, 2])
         with ex_c1:
-            xl_bytes = build_incentive_excel_bytes(tx_f_enriched, inc_df, sal_df, tier_df, period_label)
+            xl_bytes = build_incentive_excel_bytes(tx_f_enriched, inc_df, sal_df, tier_df, period_label, min_achv_pct=min_achv_pct_db, num_months=num_months)
             st.download_button(
                 "Export Sales & Incentive Report (.xlsx)",
                 data=xl_bytes,
@@ -3039,7 +3153,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             )
 
     roi_all_df = compute_event_roi_matrix(
-        tx_all, voucher_all, sal_df, pic_df, tier_df, cost_df, live_usd_rate, live_def_srv
+        tx_all, voucher_all, sal_df, pic_df, tier_df, cost_df, live_usd_rate, live_def_srv, min_achv_pct=min_achv_pct_db
     )
 
     if roi_all_df.empty:
@@ -3354,7 +3468,9 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             conn = get_db_conn()
             conn.execute("DELETE FROM event_cost_ledger")
             if not clean_led.empty:
-                db_to_sql(clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]], "event_cost_ledger", conn, if_exists="append", index=False)
+                clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]].to_sql(
+                    "event_cost_ledger", conn, if_exists="append", index=False
+                )
             conn.commit()
             conn.close()
             st.cache_data.clear()
@@ -3379,31 +3495,24 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
     if voucher_all.empty:
         st.warning("No E-Wallet voucher claims imported yet. Go to **Upload & Update Excel Data** and upload `Klaim Voucher Digital - Davies Paints (Responses).xlsx`.")
     else:
-        # 1. FILTERS (TOP BAR - 2 CLEAN ALIGNED ROWS)
+        # 1. FILTERS (TOP BAR)
         with st.container(border=True):
-            vf1, vf_m, vf4 = st.columns([1.4, 1.1, 1.3])
+            vf1, vf2, vf3, vf4, vf5 = st.columns([1.4, 1.1, 1.1, 1.2, 1.1])
             with vf1:
-                v_kw = st.text_input("Search Customer, Receipt, Phone, or E-Wallet:", placeholder="e.g. Chan Jayadi, CB03288, 0811...")
-            with vf_m:
-                v_months_opt = ["All Months"] + sorted([m for m in voucher_all["claim_month"].dropna().unique() if str(m).strip() != ""], reverse=True)
-                f_vmonth = st.selectbox("Filter Month:", v_months_opt, key="f_voucher_month")
-            with vf4:
-                v_stores_opt = ["All Stores"] + sorted([s for s in voucher_all["store_name"].dropna().unique() if s != ""])
-                f_vstore = st.selectbox("Filter Store:", v_stores_opt)
-
-            vf2, vf3, vf5 = st.columns([1.2, 1.2, 1.4])
+                v_kw = st.text_input("Search Customer, Receipt No, Phone, or E-Wallet:", placeholder="e.g. Chan Jayadi, CB03288, 0811...")
             with vf2:
                 merchants_opt = ["All Merchants"] + sorted([m for m in voucher_all["merchant"].dropna().unique() if m != ""])
                 f_merchant = st.selectbox("Merchant:", merchants_opt)
             with vf3:
                 v_status_opt = ["All Statuses", "Done", "Pending", "Duplicate", "Rejected"]
                 f_vstatus = st.selectbox("Claim Status:", v_status_opt)
+            with vf4:
+                v_stores_opt = ["All Stores"] + sorted([s for s in voucher_all["store_name"].dropna().unique() if s != ""])
+                f_vstore = st.selectbox("Store:", v_stores_opt)
             with vf5:
                 f_sec = st.selectbox("Security Filter:", ["All Claims", "Flagged / Suspicious Only", "Clean Only"])
 
         vc_f = voucher_all.copy()
-        if f_vmonth != "All Months":
-            vc_f = vc_f[vc_f["claim_month"] == f_vmonth]
         if v_kw.strip():
             k = v_kw.strip().lower()
             vc_f = vc_f[
@@ -3818,8 +3927,8 @@ elif menu == "Filter Transactions & Export":
 
         ec1, ec2, _ = st.columns([1.25, 1.25, 2])
         with ec1:
-            inc_sub = compute_incentive_summary(df_q, sal_df, pic_df, tier_df, num_months=1)
-            xl_filtered = build_incentive_excel_bytes(df_q, inc_sub, sal_df, tier_df, f_month)
+            inc_sub = compute_incentive_summary(df_q, sal_df, pic_df, tier_df, num_months=1, min_achv_pct=min_achv_pct_db)
+            xl_filtered = build_incentive_excel_bytes(df_q, inc_sub, sal_df, tier_df, f_month, min_achv_pct=min_achv_pct_db, num_months=1)
             st.download_button(
                 "Download Filtered Excel (.xlsx)",
                 data=xl_filtered,
@@ -4079,8 +4188,8 @@ elif menu == "Upload & Update Excel Data":
                 rem_rules = db_read_sql("SELECT * FROM voucher_rules", conn_cl)
                 rem_vc = db_read_sql("SELECT * FROM voucher_claims", conn_cl)
                 if not rem_vc.empty:
-                    rem_sales = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
-                    rem_pos = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
+                    rem_sales = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
+                    rem_pos = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
                     recomp_rem = recompute_voucher_security_and_values(rem_vc, rem_rules, sales_df=rem_sales, partner_pos_df=rem_pos)
                     conn_cl.execute("DELETE FROM voucher_claims")
                     db_to_sql(recomp_rem, "voucher_claims", conn_cl, if_exists="append", index=False)
@@ -4096,8 +4205,8 @@ elif menu == "Upload & Update Excel Data":
     # Live Diagnostic Inspector so user can immediately verify what receipts are in Sales DB vs Partner POS DB
     with st.expander("Database & Partner POS Receipt Inspector (Verify Uploaded Receipts)", expanded=False):
         conn_diag = get_db_conn()
-        pos_diag = db_read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
-        tx_diag = db_read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
+        pos_diag = pd.read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
+        tx_diag = pd.read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
         conn_diag.close()
 
         d1, d2 = st.columns(2)
@@ -4156,8 +4265,8 @@ elif menu == "Master PIC, Area Salary & Rules":
             db_to_sql(clean_r, "voucher_rules", conn, if_exists="append", index=False)
 
             existing_vc = db_read_sql("SELECT * FROM voucher_claims", conn)
-            sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-            pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+            sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+            pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
             if not existing_vc.empty:
                 recomp = recompute_voucher_security_and_values(existing_vc, clean_r, sales_df=sales_df, partner_pos_df=pos_df_db)
                 conn.execute("DELETE FROM voucher_claims")
@@ -4199,44 +4308,53 @@ elif menu == "Master PIC, Area Salary & Rules":
 
     with col_m2:
         with st.container(border=True):
-            st.markdown("#### 3. Incentive Payout Tiers (Editable)")
-            edited_tiers = st.data_editor(
-                tier_df[["tier_label", "min_achv", "incentive_pct"]],
-                use_container_width=True,
-                hide_index=True,
-                num_rows="dynamic",
-                column_config={
-                    "tier_label": st.column_config.TextColumn("Achievement Tier", required=True),
-                    "min_achv": st.column_config.NumberColumn("Min. Ratio (0.80 = 80%)", min_value=0.0, max_value=5.0, step=0.05, format="%.2f", required=True),
-                    "incentive_pct": st.column_config.NumberColumn("Incentive % (0.20 = 20%)", min_value=0.0, max_value=2.0, step=0.05, format="%.2f", required=True),
-                },
-                key="ed_tiers"
-            )
-            if st.button("Save Incentive Tier Changes", type="primary", use_container_width=True):
-                clean_t = edited_tiers.dropna(subset=["tier_label"]).copy()
+            st.markdown("#### 3. Global Incentive Scheme Defaults (Editable)")
+            st.caption("Independent Tier Rule: Achieving >= Min. Threshold on Premium OR Medium unlocks per-liter payout for that tier.")
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                new_min_achv = st.number_input("Min. Tier Achievement (%):", min_value=1.0, max_value=300.0, value=float(min_achv_pct_db), step=5.0, format="%.0f", key="in_min_achv")
+                new_def_r_prem = st.number_input("Default Rate Premium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_premium"].iloc[0]) if not pic_df.empty else 2500.0, step=250.0, format="%.0f", key="in_def_r_prem")
+            with sc2:
+                new_def_t_prem = st.number_input("Default Target Premium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_premium"].iloc[0]) if not pic_df.empty else 750.0, step=25.0, format="%.0f", key="in_def_t_prem")
+                new_def_r_med = st.number_input("Default Rate Medium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_medium"].iloc[0]) if not pic_df.empty else 1000.0, step=250.0, format="%.0f", key="in_def_r_med")
+            new_def_t_med = st.number_input("Default Target Medium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_medium"].iloc[0]) if not pic_df.empty else 375.0, step=25.0, format="%.0f", key="in_def_t_med")
+
+            if st.button("Apply Global Scheme to All PICs & Save", type="primary", use_container_width=True):
                 conn = get_db_conn()
-                conn.execute("DELETE FROM incentive_tiers")
-                db_to_sql(clean_t, "incentive_tiers", conn, if_exists="append", index=False)
+                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('min_achv_pct', ?)", (str(new_min_achv),))
+                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('default_rate_premium', ?)", (str(new_def_r_prem),))
+                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('default_rate_medium', ?)", (str(new_def_r_med),))
+                conn.execute(
+                    "UPDATE pic_master SET target_premium = ?, target_medium = ?, rate_premium = ?, rate_medium = ?",
+                    (float(new_def_t_prem), float(new_def_t_med), float(new_def_r_prem), float(new_def_r_med))
+                )
                 conn.commit()
                 conn.close()
                 st.cache_data.clear()
-                st.toast("Incentive tiers saved!", icon="✅")
+                st.toast("Global incentive scheme applied to all PICs!", icon="✅")
                 st.rerun()
 
     with st.container(border=True):
-        st.markdown("#### 4. Master PIC Roster, Area Assignment & Monthly Quotas")
+        st.markdown("#### 4. Master PIC Roster, Area Assignment, Quotas & Per-Liter Rates (Editable)")
         area_choices = sal_df["area_name"].tolist() if not sal_df.empty else ["SS EVENT JABO", "SS EVENT BALI"]
+        pic_cols_order = [
+            "pic_name", "area_name", "target_premium", "rate_premium",
+            "target_medium", "rate_medium", "active_status",
+            "sales_aliases", "active_from", "active_to"
+        ]
         edited_pic = st.data_editor(
-            pic_df,
+            pic_df[pic_cols_order],
             use_container_width=True,
             hide_index=True,
             num_rows="dynamic",
             column_config={
                 "pic_name": st.column_config.TextColumn("Official PIC Name", width="medium", required=True),
                 "area_name": st.column_config.SelectboxColumn("Area", options=area_choices, width="small", required=True),
-                "target_premium": st.column_config.NumberColumn("Target Premium", min_value=0, step=25, format="%.0f"),
-                "target_medium": st.column_config.NumberColumn("Target Medium", min_value=0, step=25, format="%.0f"),
-                "active_status": st.column_config.SelectboxColumn("Status", options=["Active", "Inactive"], width="small"),
+                "target_premium": st.column_config.NumberColumn("Target Prem. (L)", min_value=0, step=25, format="%.0f", default=750),
+                "rate_premium": st.column_config.NumberColumn("Rate Prem. (Rp/L)", min_value=0, step=250, format="Rp %,d", default=2500),
+                "target_medium": st.column_config.NumberColumn("Target Med. (L)", min_value=0, step=25, format="%.0f", default=375),
+                "rate_medium": st.column_config.NumberColumn("Rate Med. (Rp/L)", min_value=0, step=250, format="Rp %,d", default=1000),
+                "active_status": st.column_config.SelectboxColumn("Status", options=["Active", "Inactive"], width="small", default="Active"),
                 "sales_aliases": st.column_config.TextColumn("Sales Form Aliases (comma-separated)", width="large"),
                 "active_from": st.column_config.TextColumn("Active From (YYYY-MM)", width="small"),
                 "active_to": st.column_config.TextColumn("Active To (YYYY-MM)", width="small"),
@@ -4247,6 +4365,10 @@ elif menu == "Master PIC, Area Salary & Rules":
             clean_p = edited_pic.dropna(subset=["pic_name"]).copy()
             clean_p["pic_name"] = clean_p["pic_name"].astype(str).str.strip()
             clean_p = clean_p[clean_p["pic_name"] != ""]
+            clean_p["target_premium"] = pd.to_numeric(clean_p["target_premium"], errors="coerce").fillna(750.0)
+            clean_p["target_medium"] = pd.to_numeric(clean_p["target_medium"], errors="coerce").fillna(375.0)
+            clean_p["rate_premium"] = pd.to_numeric(clean_p["rate_premium"], errors="coerce").fillna(2500.0)
+            clean_p["rate_medium"] = pd.to_numeric(clean_p["rate_medium"], errors="coerce").fillna(1000.0)
             conn = get_db_conn()
             conn.execute("DELETE FROM pic_master")
             db_to_sql(clean_p, "pic_master", conn, if_exists="append", index=False)
