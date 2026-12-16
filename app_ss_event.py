@@ -211,7 +211,7 @@ class HybridDBConnection:
     def executemany(self, sql, seq_of_params):
         if self.is_cloud:
             for p in seq_of_params:
-                self.queue_stmt(sql, p)
+                self._conn.queue_stmt(sql, p)
             if len(self._pending) >= 150:
                 self.flush()
             return CloudCursor(self)
@@ -338,15 +338,11 @@ def parse_numeric_idr(val):
     s = str(val).strip()
     if s in ("", "-", "nan", "None", "NaN"):
         return 0.0
-    # Strip currency symbols and spaces
     s = re.sub(r"(?i)rp\.?", "", s).strip()
-    # Case 1: Indonesian format with comma decimal e.g. 1.500.000,00
     if re.match(r"^-?\d{1,3}(\.\d{3})+,\d+$", s):
         s = s.replace(".", "").replace(",", ".")
-    # Case 2: Indonesian thousand dots without decimal e.g. 1.500.000
     elif re.match(r"^-?\d{1,3}(\.\d{3})+$", s):
         s = s.replace(".", "")
-    # Case 3: US/Excel format with comma thousands e.g. 1,500,000 or 1,500,000.00
     elif re.match(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$", s):
         s = s.replace(",", "")
     s_clean = re.sub(r"[^\d.-]", "", s)
@@ -498,7 +494,6 @@ def smart_read_table(uploaded_file, preferred_sheets, key_headers):
             best_score = hits
             best_df = df_cand
             best_sh = sh
-        # Stop early if it's a preferred sheet with >= 2 header matches
         if sh in preferred_sheets and hits >= 2:
             return df_cand, sh
 
@@ -670,7 +665,6 @@ def init_db():
                 ("Risma Estriyana Clara Putri", "SS EVENT BALI", 750.0, 375.0, 2500.0, 1000.0, "Active", "RISMA ESTRIYANA CLARA PUTRI", "2026-10", ""),
             ]
         )
-    # Auto-backfill active_from (Join Month) from each PIC's earliest sales transaction if blank
     pic_rows = conn.execute("SELECT pic_name, sales_aliases, active_from FROM pic_master").fetchall()
     tx_rows = conn.execute("SELECT pic_name, tx_month FROM sales_transactions WHERE tx_month IS NOT NULL AND TRIM(tx_month) != ''").fetchall()
     for p_name, p_aliases, p_af in pic_rows:
@@ -807,7 +801,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
 
     work = df_claims.copy()
 
-    # Lookup map from sales_transactions by normalized receipt number
     rcpt_sales_map = {}
     if sales_df is not None and not sales_df.empty:
         s_tmp = sales_df.copy()
@@ -816,7 +809,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
         if not s_tmp.empty:
             rcpt_sales_map = s_tmp.groupby("r_norm")["sales_rp"].sum().to_dict()
 
-    # Direct lookup map from Partner POS database by normalized receipt number
     pos_rcpt_map = {}
     if partner_pos_df is not None and not partner_pos_df.empty:
         p_tmp = partner_pos_df.copy()
@@ -846,7 +838,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
                 if t in combined_rcpt_sales:
                     matched_sum += float(combined_rcpt_sales[t])
                 elif len(t) >= 7:
-                    # Flexible prefix/substring match (e.g. BY02219510 vs BY022195101)
                     partial_hits = [v for k, v in combined_rcpt_sales.items() if k.startswith(t) or t.startswith(k)]
                     if len(partial_hits) == 1:
                         matched_sum += float(partial_hits[0])
@@ -865,7 +856,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
     work["calculated_qty"] = calc_qtys
     work["calculated_voucher_rp"] = calc_vals
 
-    # Security / Fraud Detection Layer
     work = work.sort_values("claim_timestamp", ascending=True).reset_index(drop=True)
 
     rcpt_counts = {}
@@ -880,7 +870,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
     ew_counts = work[work["ewallet_norm"].str.len() >= 8]["ewallet_norm"].value_counts().to_dict()
     phone_counts = work[work["customer_phone"].str.len() >= 8]["customer_phone"].value_counts().to_dict()
 
-    # Check if receipt exists in actual sales_transactions or Partner POS database
     has_sales_db = bool(combined_rcpt_sales)
 
     flags_list = []
@@ -893,7 +882,6 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
         calc_v = float(r["calculated_voucher_rp"] or 0.0)
         s_inc = float(r["sales_include_rp"] or 0.0)
 
-        # 1. Duplicate Receipt Check
         has_dup_rcpt = False
         rcpt_tokens = [t.strip() for t in re.split(r"[,;/]+", r_norm) if len(t.strip()) >= 5] if r_norm else []
         for t in rcpt_tokens:
@@ -903,21 +891,17 @@ def recompute_voucher_security_and_values(df_claims, rules_df, sales_df=None, pa
         if has_dup_rcpt:
             row_flags.append(f"Duplicate Receipt ({r['receipt_no']})")
 
-        # 2. Repeat E-Wallet Account Check
         if len(ew_norm) >= 8 and ew_counts.get(ew_norm, 0) > 1:
             row_flags.append(f"Repeat E-Wallet ({ew_counts[ew_norm]}x)")
 
-        # 3. Repeat Phone Number Check
         if len(ph_norm) >= 8 and phone_counts.get(ph_norm, 0) > 1:
             row_flags.append(f"Repeat Phone ({phone_counts[ph_norm]}x)")
 
-        # 4. Cap / Rule Mismatch Check
         if rec_spent > 500000:
             row_flags.append(f"Exceeds Max Cap (Rp {rec_spent:,.0f})")
         elif s_inc > 0 and rec_spent > 0 and abs(rec_spent - calc_v) >= 50000:
             row_flags.append(f"Rule Mismatch (Paid Rp {rec_spent:,.0f} vs Calc Rp {calc_v:,.0f})")
 
-        # 5. Unverified Receipt against Sales DB & Partner POS
         if has_sales_db and rcpt_tokens:
             def token_verified(tok):
                 if tok in combined_rcpt_sales:
@@ -988,7 +972,6 @@ def ingest_voucher_files(uploaded_files, mode="append"):
         df["claim_status"] = pick(["Status", "Status Klaim", "claim_status"]).apply(normalize_claim_status)
         df["note"] = pick(["Note", "Notes", "Keterangan", "note"]).fillna("").astype(str).str.strip()
 
-        # Auto-fill recorded_spent_rp if Status is Done in Excel but Voucher Spent column was left blank
         df = df[(df["claim_timestamp"] != "") | (df["customer_name"] != "") | (df["receipt_no"] != "")].copy()
         if not df.empty:
             parts.append(df)
@@ -1033,7 +1016,6 @@ def ingest_voucher_files(uploaded_files, mode="append"):
 
     final_df = recompute_voucher_security_and_values(combined, rules_df, sales_df=sales_df, partner_pos_df=pos_df_db)
 
-    # If claim_status is Done and recorded_spent_rp is 0, set recorded_spent_rp = calculated_voucher_rp
     mask_done_zero = (final_df["claim_status"] == "Done") & (final_df["recorded_spent_rp"].fillna(0) <= 0)
     final_df.loc[mask_done_zero, "recorded_spent_rp"] = final_df.loc[mask_done_zero, "calculated_voucher_rp"]
     mask_qty_zero = (final_df["claim_status"] == "Done") & (final_df["recorded_qty"].fillna(0) <= 0)
@@ -1262,7 +1244,6 @@ def apply_partner_sales_matching(df_tx, exact_base_df, family_vol_df, rcpt_only_
             ratio = (r["qty_num"] / r["grp_qty_fam"]) if r["grp_qty_fam"] > 0 else 1.0
             matched_val = round(float(r["amt_m2"]) * ratio, 0)
         elif pd.notna(r["amt_m3"]) and float(r["amt_m3"]) > 0 and r["rcpt_norm"] != "":
-            # Receipt-level fallback: split proportional to volume (or equal count if volume is 0)
             row_vol = float(r["vol"]) * float(r["qty_num"])
             if float(r["grp_vol_rcpt"]) > 0 and row_vol > 0:
                 ratio = row_vol / float(r["grp_vol_rcpt"])
@@ -1270,7 +1251,6 @@ def apply_partner_sales_matching(df_tx, exact_base_df, family_vol_df, rcpt_only_
                 ratio = 1.0 / max(1.0, float(r["grp_cnt_rcpt"]))
             matched_val = round(float(r["amt_m3"]) * ratio, 0)
 
-        # Fallback 4: Fuzzy receipt suffix match (handles typos like BY00218697 vs BY02218697 when same product family & vol)
         if (matched_val is None or matched_val <= 0) and len(str(r["rcpt_norm"])) >= 7 and not family_vol_df.empty:
             tail6 = str(r["rcpt_norm"])[-6:]
             cand_f = family_vol_df[
@@ -1322,7 +1302,6 @@ def reconcile_db_with_partner_files(partner_files, overwrite_existing=False):
     else:
         updated_df = tx_df
 
-    # Always recompute voucher claims against BOTH sales_transactions AND partner_pos_sales!
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
     vc_df = db_read_sql("SELECT * FROM voucher_claims", conn)
     if not vc_df.empty:
@@ -1426,7 +1405,6 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
             )
 
     def make_fp(r):
-        # Canonicalize fields so slightly different timestamp/receipt/case formatting across uploads never creates 2x duplicates
         dt_part = str(r['tx_date']).strip() if str(r['tx_date']).strip() else str(r['tx_timestamp']).strip()[:10]
         pic_part = re.sub(r"\s+", " ", str(r['pic_name']).strip().upper())
         st_part = re.sub(r"\s+", " ", str(r['store_name']).strip().upper())
@@ -1471,7 +1449,6 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
             db_to_sql(pd.DataFrame(to_insert), "sales_transactions", conn, if_exists="append", index=False)
             added_cnt = len(to_insert)
 
-    # Also refresh voucher claims in case newly imported sales fill missing sales_include_rp
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
     vc_df = db_read_sql("SELECT * FROM voucher_claims", conn)
     if not vc_df.empty:
@@ -1507,7 +1484,6 @@ def deduplicate_sales_table(conn):
         return hashlib.sha256(raw_s.encode("utf-8")).hexdigest()[:24]
 
     tx_df["_canon_fp"] = tx_df.apply(canonical_key, axis=1)
-    # Prefer keeping rows that have sales_rp > 0 when deduplicating
     tx_df["_has_rp"] = (pd.to_numeric(tx_df["sales_rp"], errors="coerce").fillna(0) > 0).astype(int)
     tx_df = tx_df.sort_values(["_has_rp", "tx_timestamp"], ascending=[False, False])
     deduped = tx_df.drop_duplicates(subset=["_canon_fp"], keep="first").copy()
@@ -1896,7 +1872,6 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
     """
     rate = float(usd_rate) if usd_rate and float(usd_rate) > 0 else 17500.0
 
-    # Collect all (month, area) pairs from sales, vouchers, and cost ledger
     pairs = set()
     tx_work = tx_all.copy()
     if not tx_work.empty:
@@ -1909,7 +1884,6 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
 
     vc_work = voucher_all.copy() if voucher_all is not None else pd.DataFrame()
     if not vc_work.empty:
-        # Map voucher claim to area via receipt match in tx_work first, fallback store name
         rcpt_area_map = {}
         if not tx_work.empty:
             for rn, ar in zip(tx_work["no_receipt"].apply(normalize_receipt_no), tx_work["area_name"]):
@@ -1956,7 +1930,6 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
         vol_med = float(sub_tx[sub_tx["product_tier"] == "Medium"]["total_volume"].sum()) if not sub_tx.empty else 0.0
         rcpt_cnt = int(len(sub_tx))
 
-        # Determine active PICs in this area & month (strictly respecting active_from / active_to)
         all_area_pics = pic_df[pic_df["area_name"] == area].copy() if not pic_df.empty else pd.DataFrame()
         area_pics = all_area_pics.copy()
         if not area_pics.empty:
@@ -1987,18 +1960,15 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
             incentive_rp = float(inc_sub["Total Incentive (Rp)"].sum())
             active_pic_cnt = int(len(area_pics))
         elif all_area_pics.empty and gross_rp > 0:
-            # Fallback only if area has no PIC registered in Master PIC at all, yet has sales
             sal_row = sal_df[sal_df["area_name"] == area] if not sal_df.empty else pd.DataFrame()
             base_sal_rp = float(sal_row.iloc[0]["base_salary"]) if not sal_row.empty else 0.0
             incentive_rp = 0.0
             active_pic_cnt = 1 if base_sal_rp > 0 else 0
         else:
-            # No active PIC in this month (e.g., before PIC's active_from start month)
             base_sal_rp = 0.0
             incentive_rp = 0.0
             active_pic_cnt = 0
 
-        # Vehicle service & other operational cost
         if (m, area) in cost_map:
             service_rp, other_rp, c_note = cost_map[(m, area)]
         else:
@@ -2006,7 +1976,6 @@ def compute_event_roi_matrix(tx_all, voucher_all, sal_df, pic_df, tier_df, cost_
             other_rp = 0.0
             c_note = "Default monthly vehicle service" if active_pic_cnt > 0 else "No active PIC in period"
 
-        # Voucher claims (Done + Pending) for this Month & Area
         vc_paid_rp = 0.0
         vc_pend_rp = 0.0
         if not vc_work.empty:
@@ -2162,7 +2131,6 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
     ws_sum["A2"] = f"Reporting Period: {period_label} | Export Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
     ws_sum["A2"].font = Font(name="Plus Jakarta Sans", size=10, italic=True, color=DEEP_TEAL)
 
-    # Editable Incentive Scheme Parameters Block (Rows 4-6)
     def_t_prem = float(inc_df["Target Premium"].iloc[0] / max(1, num_months)) if not inc_df.empty else 750.0
     def_t_med = float(inc_df["Target Medium"].iloc[0] / max(1, num_months)) if not inc_df.empty else 375.0
     def_r_prem = float(inc_df["Rate Prem (Rp/L)"].iloc[0]) if (not inc_df.empty and "Rate Prem (Rp/L)" in inc_df.columns) else 2500.0
@@ -2823,7 +2791,6 @@ with st.sidebar:
     st.divider()
     tot_vol_all = tx_all["total_volume"].sum() if not tx_all.empty else 0.0
     tot_rp_all = tx_all["sales_rp"].sum() if not tx_all.empty else 0.0
-    # Voucher Paid includes recorded_spent_rp (or calculated_voucher_rp if Done)
     if not voucher_all.empty:
         done_mask = voucher_all["claim_status"] == "Done"
         done_vals = np.where(
@@ -2916,7 +2883,6 @@ if menu == "Dashboard Overview & Incentive":
                     aliases.add(a.strip().upper())
             tx_f = tx_f[tx_f["pic_name"].str.upper().str.strip().isin(aliases)]
         elif auto_scope_pics:
-            # 1) Filter by active_from / active_to month window if configured in Master PIC
             if filter_mode == "Monthly":
                 def pic_in_month(row):
                     af = str(row.get("active_from") or "").strip()[:7]
@@ -2928,7 +2894,6 @@ if menu == "Dashboard Overview & Incentive":
                     return True
                 pic_sub = pic_sub[pic_sub.apply(pic_in_month, axis=1)].copy()
 
-            # 2) If transactions exist in the filtered slice, keep only PICs who actually had sales in that period/store
             if not tx_f.empty and not pic_sub.empty:
                 active_names_in_tx = {str(x).strip().upper() for x in tx_f["pic_name"].dropna().unique() if str(x).strip() != ""}
                 def pic_has_tx(row):
@@ -2941,14 +2906,12 @@ if menu == "Dashboard Overview & Incentive":
                 if not matched_active.empty:
                     pic_sub = matched_active
             elif not pic_sub.empty:
-                # No sales yet in this period: keep Active status PICs
                 act_only = pic_sub[pic_sub["active_status"].str.lower() == "active"].copy()
                 if not act_only.empty:
                     pic_sub = act_only
 
         inc_df = compute_incentive_summary(tx_f, sal_df, pic_sub, tier_df, num_months=num_months, min_achv_pct=min_achv_pct_db)
 
-        # Warn if there are PIC names in sales_transactions not mapped to any Master PIC
         mapped_aliases = set()
         for _, pr in pic_df.iterrows():
             mapped_aliases.add(str(pr["pic_name"]).strip().upper())
@@ -2968,6 +2931,15 @@ if menu == "Dashboard Overview & Incentive":
         tot_vol = tx_f["total_volume"].sum()
         tot_target = inc_df["Total Target (L/Kg)"].sum()
         overall_achv = (tot_vol / tot_target * 100.0) if tot_target > 0 else 0.0
+
+        tot_t_prem = inc_df["Target Premium"].sum()
+        tot_a_prem = inc_df["Achv Premium"].sum()
+        prem_achv_pct = (tot_a_prem / tot_t_prem * 100.0) if tot_t_prem > 0 else 0.0
+
+        tot_t_med = inc_df["Target Medium"].sum()
+        tot_a_med = inc_df["Achv Medium"].sum()
+        med_achv_pct = (tot_a_med / tot_t_med * 100.0) if tot_t_med > 0 else 0.0
+
         tot_inc_rp = inc_df["Total Incentive (Rp)"].sum()
         eligible_cnt = int((inc_df["Total Incentive (Rp)"] > 0).sum())
 
@@ -2977,7 +2949,12 @@ if menu == "Dashboard Overview & Incentive":
         with k2:
             render_kpi("Total Volume Sold", f"{tot_vol:,.1f} L/Kg", badge=f"Target {tot_target:,.0f}", sub="Combined Premium + Medium volume", accent="accent-deep")
         with k3:
-            render_kpi("Target Achievement", f"{overall_achv:.1f}%", badge=f"{min_achv_pct_db:.0f}% Tier Threshold", sub="Independent Premium or Medium target")
+            render_kpi(
+                "Premium / Medium",
+                f"{prem_achv_pct:.1f}% / {med_achv_pct:.1f}%",
+                badge=f"{min_achv_pct_db:.0f}% Tier",
+                sub=f"Total {overall_achv:.1f}%"
+            )
         with k4:
             sub_inc = f"{eligible_cnt} PIC Qualified (>= {min_achv_pct_db:.0f}% Prem or Med)" if eligible_cnt > 0 else f"No PIC reached {min_achv_pct_db:.0f}% tier target yet"
             render_kpi("Total Incentive Payout", fmt_idr(tot_inc_rp), badge=f"{eligible_cnt} PIC Eligible", sub=sub_inc)
@@ -3224,7 +3201,6 @@ elif menu == "Event Budget & ROI (IDR/USD)":
 
         st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-        # Cost Structure Breakdown Mini-Summary
         render_hdr("Monthly & Area Event P&L and ROI Matrix (IDR & USD)")
         st.caption(
             "Includes **Base Salary**, **PIC Incentive**, **Vehicle Service (default Rp 150.000/mo)**, and **E-Wallet Vouchers (Paid + Pending)**."
@@ -3295,7 +3271,6 @@ elif menu == "Event Budget & ROI (IDR/USD)":
         ]
         render_selection_inspector(roi_f, sel_roi_rows, roi_num_cols, "Gross Sales (Rp)", "roi_sel")
 
-        # Build SKU & Color Mix for current filter so it can be charted and exported
         tx_roi_sub = tx_all.copy()
         if not tx_roi_sub.empty:
             tx_roi_sub["area_name"] = [
@@ -3349,7 +3324,6 @@ elif menu == "Event Budget & ROI (IDR/USD)":
 
         st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
 
-        # Charts: Cost Composition vs Gross Sales + Top Product & Color Mix
         ch_r1, ch_r2 = st.columns([1.25, 1.15])
         with ch_r1:
             render_hdr("Revenue vs. Event Cost Breakdown by Month & Area")
@@ -3433,7 +3407,6 @@ elif menu == "Event Budget & ROI (IDR/USD)":
                         }
                     )
 
-    # Editable Monthly & Area Operational Cost Ledger (Vehicle Service & Adjustments)
     with st.expander("Edit Monthly & Area Vehicle Service / Additional Operational Costs", expanded=False):
         st.caption(
             "By default, every active Month & Area automatically applies **Rp 150.000/month** per active PIC for vehicle service. "
@@ -3484,7 +3457,7 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             st.rerun()
 
 # ==============================================================================
-# PAGE 2: E-WALLET VOUCHERS, PENDING REMINDER & FRAUD SECURITY SYSTEM
+# PAGE 3: E-WALLET VOUCHERS, PENDING REMINDER & FRAUD SECURITY SYSTEM
 # ==============================================================================
 elif menu == "E-Wallet Vouchers & Fraud Check":
     render_hdr("E-Wallet Voucher Tracker, Payout Reminders & Anti-Fraud Security")
@@ -3501,7 +3474,6 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
     if voucher_all.empty:
         st.warning("No E-Wallet voucher claims imported yet. Go to **Upload & Update Excel Data** and upload `Klaim Voucher Digital - Davies Paints (Responses).xlsx`.")
     else:
-        # 1. FILTERS (TOP BAR)
         with st.container(border=True):
             vf1, vf2, vf3, vf4, vf5 = st.columns([1.4, 1.1, 1.1, 1.2, 1.1])
             with vf1:
@@ -3539,7 +3511,6 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
         elif f_sec == "Clean Only":
             vc_f = vc_f[vc_f["fraud_flags"] == "Clean"]
 
-        # 2. KPI SUMMARY CARDS
         done_sub = vc_f[vc_f["claim_status"] == "Done"]
         done_spent = float(
             np.where(
@@ -3565,7 +3536,6 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
 
         st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-        # 3. ACTIONABLE PENDING PAYOUT QUEUE (IF ANY PENDING CLAIMS EXIST)
         pending_queue = voucher_all[voucher_all["claim_status"] == "Pending"].copy()
         if not pending_queue.empty:
             tot_pending_val = pending_queue["calculated_voucher_rp"].sum()
@@ -3654,7 +3624,6 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
                         use_container_width=True
                     )
 
-        # 4. MAIN EDITABLE CLAIMS TABLE (MOVED UP FOR DIRECT OPERATIONAL REVIEW & EDITING)
         render_hdr("All E-Wallet Voucher Claims (Editable Status, Security Flag & Notes)")
         st.caption("Review each claim's **Status**, **Security Flag**, and **Calc Voucher** directly below. Edit **Status** or **Note** and click **Save Voucher Status Updates**.")
 
@@ -3737,7 +3706,6 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
 
         st.markdown("<div style='height:1.0rem;'></div>", unsafe_allow_html=True)
 
-        # 5. BOTTOM ANALYTICS & EXPLICIT ANTI-FRAUD AUDIT SECTION
         vc_tmp = vc_f.copy()
         vc_tmp["effective_paid_rp"] = np.where(
             vc_tmp["claim_status"] == "Done",
@@ -3848,7 +3816,7 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
                 )
 
 # ==============================================================================
-# PAGE 3: FILTER TRANSACTIONS & EXPORT (WITH CUSTOMER VOUCHER PAYOUT INFO)
+# PAGE 4: FILTER TRANSACTIONS & EXPORT (WITH CUSTOMER VOUCHER PAYOUT INFO)
 # ==============================================================================
 elif menu == "Filter Transactions & Export":
     render_hdr("Sales Transaction Explorer & Customer Voucher Payout View")
@@ -3922,14 +3890,12 @@ elif menu == "Filter Transactions & Export":
         if use_date_range and isinstance(dr, tuple) and len(dr) == 2:
             df_q = df_q[(df_q["tx_date"] >= str(dr[0])) & (df_q["tx_date"] <= str(dr[1]))]
 
-        # Deduplicate receipt-level voucher sum for summary banner
         unique_rcpt_vc = df_q[df_q["Voucher Earned (Rp)"] > 0].drop_duplicates(subset=["no_receipt"])["Voucher Earned (Rp)"].sum()
 
         st.info(
             f"Found **{len(df_q):,}** matching transactions | Total Volume: **{df_q['total_volume'].sum():,.1f} L/Kg** | "
             f"Total Revenue: **{fmt_idr(df_q['sales_rp'].sum())}** | Linked Customer Vouchers: **{fmt_idr(unique_rcpt_vc)}**"
         )
-
 
         ec1, ec2, _ = st.columns([1.25, 1.25, 2])
         with ec1:
@@ -3998,7 +3964,7 @@ elif menu == "Filter Transactions & Export":
         render_selection_inspector(df_q, sel_tx_rows, ["sales_rp", "total_volume", "quantity", "Voucher Earned (Rp)"], "sales_rp", "tx_sel")
 
 # ==============================================================================
-# PAGE 4: UPLOAD & UPDATE EXCEL DATA (SALES, PARTNER POS & E-WALLET VOUCHERS)
+# PAGE 5: UPLOAD & UPDATE EXCEL DATA (SALES, PARTNER POS & E-WALLET VOUCHERS)
 # ==============================================================================
 elif menu == "Upload & Update Excel Data":
     render_hdr("Upload & Auto-Compile Sales, Partner POS & E-Wallet Voucher Claims")
@@ -4089,7 +4055,6 @@ elif menu == "Upload & Update Excel Data":
                 except Exception as e:
                     st.error(f"Processing failed: {e}")
 
-    # Cloud Database One-Click Sync (Upload local ss_event_incentive.db straight to Turso Cloud)
     if is_cloud_db_active():
         with st.container(border=True):
             st.markdown("#### Migrate / Restore Existing Local SQLite Database (`.db`) to Cloud")
@@ -4128,7 +4093,6 @@ elif menu == "Upload & Update Excel Data":
                     st.success(f"Cloud migration complete! ({', '.join(copied_stats)})")
                     st.toast("Local database synced to Turso Cloud!", icon="✅")
 
-    # Database Maintenance & Historical Cutoff Cleanup
     with st.container(border=True):
         st.markdown("#### Database Maintenance & Historical Data Cleanup")
         st.caption(
@@ -4190,7 +4154,6 @@ elif menu == "Upload & Update Excel Data":
                     cur_cl.execute("DELETE FROM event_cost_ledger WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_str,))
                     deleted_summary.append(f"Cost Ledger: {cur_cl.rowcount:,}")
 
-                # Re-run fraud & rule check on remaining voucher claims so repeat counts reflect clean post-cutoff DB
                 rem_rules = db_read_sql("SELECT * FROM voucher_rules", conn_cl)
                 rem_vc = db_read_sql("SELECT * FROM voucher_claims", conn_cl)
                 if not rem_vc.empty:
@@ -4208,7 +4171,6 @@ elif menu == "Upload & Update Excel Data":
                 st.toast(msg_done, icon="✅")
                 st.rerun()
 
-    # Live Diagnostic Inspector so user can immediately verify what receipts are in Sales DB vs Partner POS DB
     with st.expander("Database & Partner POS Receipt Inspector (Verify Uploaded Receipts)", expanded=False):
         conn_diag = get_db_conn()
         pos_diag = db_read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
@@ -4235,7 +4197,7 @@ elif menu == "Upload & Update Excel Data":
             st.dataframe(pos_diag.head(10), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# PAGE 5: MASTER PIC, AREA SALARY, INCENTIVE TIERS & VOUCHER RULES
+# PAGE 6: MASTER PIC, AREA SALARY, INCENTIVE TIERS & VOUCHER RULES
 # ==============================================================================
 elif menu == "Master PIC, Area Salary & Rules":
     render_hdr("Master Registry: PIC Roster, Area Salaries, Incentive Tiers & Voucher Rules")
