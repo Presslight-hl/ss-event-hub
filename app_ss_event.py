@@ -21,7 +21,7 @@ except ImportError:
     HAS_PLOTLY = False
 
 # ==============================================================================
-# PAGE CONFIG & DAVIES PAINTS INDONESIA BRAND STYLING (100% ENGLISH UI)
+# PAGE CONFIG & DAVIES PAINTS INDONESIA BRAND STYLING
 # ==============================================================================
 st.set_page_config(
     page_title="Davies Paints Indonesia | SS Event Sales, Incentive & Voucher Hub",
@@ -126,6 +126,7 @@ class CloudCursor:
         self._rows = []
         self._cols = []
         self.rowcount = 0
+        self._local_cur = None if conn_wrapper.is_cloud else conn_wrapper._local.cursor()
 
     def execute(self, sql, params=None):
         if self._conn.is_cloud:
@@ -139,10 +140,10 @@ class CloudCursor:
                 self.rowcount = 1
         else:
             if params is not None:
-                self._conn._local.execute(sql, params)
+                self._local_cur.execute(sql, params)
             else:
-                self._conn._local.execute(sql)
-            self.rowcount = self._conn._local.total_changes
+                self._local_cur.execute(sql)
+            self.rowcount = self._local_cur.rowcount
         return self
 
     def executemany(self, sql, seq_of_params):
@@ -152,18 +153,18 @@ class CloudCursor:
             if len(self._conn._pending) >= 150:
                 self._conn.flush()
         else:
-            self._conn._local.executemany(sql, seq_of_params)
+            self._local_cur.executemany(sql, seq_of_params)
         return self
 
     def fetchall(self):
         if self._conn.is_cloud:
             return self._rows
-        return self._conn._local.cursor().fetchall()
+        return self._local_cur.fetchall()
 
     def fetchone(self):
         if self._conn.is_cloud:
             return self._rows[0] if self._rows else None
-        return self._conn._local.cursor().fetchone()
+        return self._local_cur.fetchone()
 
 class HybridDBConnection:
     """Drop-in replacement for sqlite3.connect that routes to Turso Cloud when configured, else local SQLite."""
@@ -751,6 +752,7 @@ def init_db():
     conn.commit()
     conn.close()
 
+@st.cache_resource(show_spinner=False)
 def ensure_db_initialized():
     init_db()
     return True
@@ -935,8 +937,8 @@ def ingest_voucher_files(uploaded_files, mode="append"):
     ensure_db_initialized()
     conn = get_db_conn()
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
-    sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-    pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+    sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+    pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
 
     parts = []
     for uf in uploaded_files:
@@ -1466,15 +1468,15 @@ def ingest_sales_files(uploaded_files, partner_files=None, mode="append", overwr
                     )
                     upd_ex_cnt += 1
         if to_insert:
-            pd.DataFrame(to_insert).to_sql("sales_transactions", conn, if_exists="append", index=False)
+            db_to_sql(pd.DataFrame(to_insert), "sales_transactions", conn, if_exists="append", index=False)
             added_cnt = len(to_insert)
 
     # Also refresh voucher claims in case newly imported sales fill missing sales_include_rp
     rules_df = db_read_sql("SELECT * FROM voucher_rules", conn)
     vc_df = db_read_sql("SELECT * FROM voucher_claims", conn)
     if not vc_df.empty:
-        all_sales_now = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-        all_pos_now = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+        all_sales_now = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+        all_pos_now = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
         recomp = recompute_voucher_security_and_values(vc_df, rules_df, sales_df=all_sales_now, partner_pos_df=all_pos_now)
         conn.execute("DELETE FROM voucher_claims")
         db_to_sql(recomp, "voucher_claims", conn, if_exists="append", index=False)
@@ -1525,14 +1527,14 @@ def deduplicate_sales_table(conn):
 def load_all_tables():
     ensure_db_initialized()
     conn = get_db_conn()
-    tx_df = pd.read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
+    tx_df = db_read_sql("SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC", conn)
     sal_df = db_read_sql("SELECT * FROM area_salaries ORDER BY area_name", conn)
-    pic_df = pd.read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
+    pic_df = db_read_sql("SELECT * FROM pic_master ORDER BY area_name, pic_name", conn)
     tier_df = db_read_sql("SELECT * FROM incentive_tiers ORDER BY min_achv ASC", conn)
     rules_df = db_read_sql("SELECT * FROM voucher_rules ORDER BY effective_from ASC", conn)
     voucher_df = db_read_sql("SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC", conn)
-    cost_df = pd.read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
-    settings_df = pd.read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
+    cost_df = db_read_sql("SELECT * FROM event_cost_ledger ORDER BY tx_month DESC, area_name ASC", conn)
+    settings_df = db_read_sql("SELECT setting_key, setting_value FROM app_settings", conn)
     conn.close()
     s_map = dict(zip(settings_df["setting_key"], settings_df["setting_value"])) if not settings_df.empty else {}
     if not pic_df.empty:
@@ -3468,7 +3470,8 @@ elif menu == "Event Budget & ROI (IDR/USD)":
             conn = get_db_conn()
             conn.execute("DELETE FROM event_cost_ledger")
             if not clean_led.empty:
-                clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]].to_sql(
+                db_to_sql(
+                    clean_led[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]],
                     "event_cost_ledger", conn, if_exists="append", index=False
                 )
             conn.commit()
@@ -4188,8 +4191,8 @@ elif menu == "Upload & Update Excel Data":
                 rem_rules = db_read_sql("SELECT * FROM voucher_rules", conn_cl)
                 rem_vc = db_read_sql("SELECT * FROM voucher_claims", conn_cl)
                 if not rem_vc.empty:
-                    rem_sales = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
-                    rem_pos = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
+                    rem_sales = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn_cl)
+                    rem_pos = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn_cl)
                     recomp_rem = recompute_voucher_security_and_values(rem_vc, rem_rules, sales_df=rem_sales, partner_pos_df=rem_pos)
                     conn_cl.execute("DELETE FROM voucher_claims")
                     db_to_sql(recomp_rem, "voucher_claims", conn_cl, if_exists="append", index=False)
@@ -4205,8 +4208,8 @@ elif menu == "Upload & Update Excel Data":
     # Live Diagnostic Inspector so user can immediately verify what receipts are in Sales DB vs Partner POS DB
     with st.expander("Database & Partner POS Receipt Inspector (Verify Uploaded Receipts)", expanded=False):
         conn_diag = get_db_conn()
-        pos_diag = pd.read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
-        tx_diag = pd.read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
+        pos_diag = db_read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
+        tx_diag = db_read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
         conn_diag.close()
 
         d1, d2 = st.columns(2)
@@ -4265,8 +4268,8 @@ elif menu == "Master PIC, Area Salary & Rules":
             db_to_sql(clean_r, "voucher_rules", conn, if_exists="append", index=False)
 
             existing_vc = db_read_sql("SELECT * FROM voucher_claims", conn)
-            sales_df = pd.read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
-            pos_df_db = pd.read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+            sales_df = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+            pos_df_db = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
             if not existing_vc.empty:
                 recomp = recompute_voucher_security_and_values(existing_vc, clean_r, sales_df=sales_df, partner_pos_df=pos_df_db)
                 conn.execute("DELETE FROM voucher_claims")
@@ -4312,12 +4315,12 @@ elif menu == "Master PIC, Area Salary & Rules":
             st.caption("Independent Tier Rule: Achieving >= Min. Threshold on Premium OR Medium unlocks per-liter payout for that tier.")
             sc1, sc2 = st.columns(2)
             with sc1:
-                new_min_achv = st.number_input("Min. Tier Achievement (%):", min_value=1.0, max_value=300.0, value=float(min_achv_pct_db), step=5.0, format="%.0f", key="in_min_achv")
+                new_def_t_prem = st.number_input("Default Target Premium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_premium"].iloc[0]) if not pic_df.empty else 750.0, step=25.0, format="%.0f", key="in_def_t_prem")
                 new_def_r_prem = st.number_input("Default Rate Premium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_premium"].iloc[0]) if not pic_df.empty else 2500.0, step=250.0, format="%.0f", key="in_def_r_prem")
             with sc2:
-                new_def_t_prem = st.number_input("Default Target Premium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_premium"].iloc[0]) if not pic_df.empty else 750.0, step=25.0, format="%.0f", key="in_def_t_prem")
+                new_def_t_med = st.number_input("Default Target Medium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_medium"].iloc[0]) if not pic_df.empty else 375.0, step=25.0, format="%.0f", key="in_def_t_med")
                 new_def_r_med = st.number_input("Default Rate Medium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_medium"].iloc[0]) if not pic_df.empty else 1000.0, step=250.0, format="%.0f", key="in_def_r_med")
-            new_def_t_med = st.number_input("Default Target Medium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_medium"].iloc[0]) if not pic_df.empty else 375.0, step=25.0, format="%.0f", key="in_def_t_med")
+            new_min_achv = st.number_input("Min. Tier Achievement (%):", min_value=1.0, max_value=300.0, value=float(min_achv_pct_db), step=5.0, format="%.0f", key="in_min_achv")
 
             if st.button("Apply Global Scheme to All PICs & Save", type="primary", use_container_width=True):
                 conn = get_db_conn()
