@@ -405,6 +405,21 @@ def db_to_sql(df, table_name, conn, if_exists="append", index=False):
         if df.empty and if_exists != "replace":
             return
         target = conn._local if isinstance(conn, HybridDBConnection) else conn
+        cur_chk = target.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,)
+        ).fetchone()
+        if if_exists == "replace" and cur_chk is not None:
+            target.execute(f'DELETE FROM "{table_name}"')
+            if df.empty:
+                return
+            cols = list(df.columns)
+            col_str = ", ".join([f'"{c}"' for c in cols])
+            ph_str = ", ".join(["?"] * len(cols))
+            ins_sql = f'INSERT INTO "{table_name}" ({col_str}) VALUES ({ph_str})'
+            clean_df = df.astype(object).where(pd.notna(df), None)
+            target.executemany(ins_sql, clean_df.values.tolist())
+            return
         if if_exists == "replace" and df.empty:
             target.execute(f'DELETE FROM "{table_name}"')
             return
@@ -809,7 +824,6 @@ def init_db():
         )
     """)
 
-    # Batch schema inspection & row counts in 1 round-trip
     meta_dfs = db_read_batch([
         ("PRAGMA table_info(sales_transactions)", None),
         ("PRAGMA table_info(pic_master)", None),
@@ -899,16 +913,15 @@ def init_db():
             "INSERT INTO voucher_rules (effective_from, min_spend_rp, voucher_unit_rp, max_voucher_rp, is_multiple, rule_note) VALUES (?, ?, ?, ?, ?, ?)",
             [
                 ("2025-01-01", 1000000.0, 50000.0, 500000.0, 1, "Initial Promo Rule (Rp 1.000.000 min spend)"),
-                ("2026-12-11", 1500000.0, 50000.0, 500000.0, 1, "Updated Rule effective Dec 11, 2026 (Rp 1.500.000 min spend)"),
+                ("2027-01-02", 1500000.0, 50000.0, 500000.0, 1, "Updated Rule effective Jan 02, 2027 (Rp 1.500.000 min spend)"),
             ]
         )
     else:
         conn.execute(
-            "UPDATE voucher_rules SET effective_from = '2026-12-11', rule_note = 'Updated Rule effective Dec 11, 2026 (Rp 1.500.000 min spend)' "
-            "WHERE effective_from = '2026-12-14' AND min_spend_rp = 1500000.0"
+            "UPDATE voucher_rules SET effective_from = '2027-01-02', rule_note = 'Updated Rule effective Jan 02, 2027 (Rp 1.500.000 min spend)' "
+            "WHERE effective_from = '2027-01-02' AND min_spend_rp = 1500000.0"
         )
 
-    # Flush pending writes, then only scan sales_transactions if any PIC lacks active_from
     conn.commit()
     missing_af_df = db_read_sql(
         "SELECT pic_name, sales_aliases FROM pic_master WHERE active_from IS NULL OR TRIM(active_from) = ''",
@@ -1824,10 +1837,10 @@ def compute_incentive_summary(tx_sub, sal_df, pic_df, tier_df=None, num_months=1
     return pd.DataFrame(rows)
 
 @st.cache_data(ttl=300, show_spinner=False)
-def enrich_transactions_with_vouchers(tx_df, voucher_df):
+def enrich_transactions_with_vouchers(tx_df, voucher_df, rules_df=None):
     """
     Vectorized linking of E-Wallet voucher claims back to customer sales transactions
-    by normalized Receipt No (and fallback Customer Phone).
+    by normalized Receipt No (and fallback Customer Phone), including complete payout details.
     """
     if tx_df.empty:
         return tx_df
@@ -1836,88 +1849,185 @@ def enrich_transactions_with_vouchers(tx_df, voucher_df):
     work["Voucher Earned (Rp)"] = 0.0
     work["Voucher Merchant"] = "-"
     work["Voucher Status"] = "-"
+    work["E-Wallet No"] = "-"
+    work["Account Holder Name"] = "-"
+    work["Voucher Claim ID"] = "-"
+    work["Voucher Claim Date"] = "-"
+    work["Sales Include (Rp)"] = 0.0
+    work["Min Spend Rule (Rp)"] = 0.0
+    work["Voucher Qty"] = 0
+    work["Voucher Actual Paid (Rp)"] = 0.0
+    work["Voucher Fraud Flags"] = "-"
+    work["Voucher Note"] = "-"
 
     if voucher_df is None or voucher_df.empty:
-        return work
+        valid_vc = pd.DataFrame()
+    else:
+        valid_vc = voucher_df[~voucher_df["claim_status"].isin(["Rejected", "Duplicate"])].copy()
+        if valid_vc.empty:
+            valid_vc = voucher_df.copy()
 
-    valid_vc = voucher_df[~voucher_df["claim_status"].isin(["Rejected", "Duplicate"])].copy()
-    if valid_vc.empty:
-        valid_vc = voucher_df.copy()
+        eff_rp = np.where(
+            (valid_vc["claim_status"] == "Done") & (pd.to_numeric(valid_vc["recorded_spent_rp"], errors="coerce").fillna(0) > 0),
+            pd.to_numeric(valid_vc["recorded_spent_rp"], errors="coerce").fillna(0),
+            pd.to_numeric(valid_vc["calculated_voucher_rp"], errors="coerce").fillna(0)
+        )
+        valid_vc = valid_vc.assign(_eff_rp=eff_rp)
 
-    eff_rp = np.where(
-        (valid_vc["claim_status"] == "Done") & (pd.to_numeric(valid_vc["recorded_spent_rp"], errors="coerce").fillna(0) > 0),
-        pd.to_numeric(valid_vc["recorded_spent_rp"], errors="coerce").fillna(0),
-        pd.to_numeric(valid_vc["calculated_voucher_rp"], errors="coerce").fillna(0)
-    )
-    valid_vc = valid_vc.assign(_eff_rp=eff_rp)
+    def _add_entry(store_dict, key, row_info):
+        entry = store_dict.get(key)
+        if entry is None:
+            store_dict[key] = {
+                "rp": float(row_info["rp"]),
+                "merchants": {row_info["merchant"]},
+                "statuses": {row_info["status"]},
+                "ewallets": {row_info["ewallet"]} if row_info["ewallet"] else set(),
+                "holders": {row_info["holder"]} if row_info["holder"] else set(),
+                "claim_ids": {row_info["claim_id"]} if row_info["claim_id"] else set(),
+                "claim_dates": {row_info["claim_date"]} if row_info["claim_date"] else set(),
+                "sales_inc": float(row_info["sales_inc"]),
+                "min_spend": float(row_info["min_spend"]),
+                "calc_qty": int(row_info["calc_qty"]),
+                "paid_rp": float(row_info["paid_rp"]),
+                "fraud_flags": {row_info["fraud_flags"]} if row_info["fraud_flags"] else set(),
+                "notes": {row_info["note"]} if row_info["note"] else set(),
+            }
+        else:
+            entry["rp"] += float(row_info["rp"])
+            entry["merchants"].add(row_info["merchant"])
+            entry["statuses"].add(row_info["status"])
+            if row_info["ewallet"]:
+                entry["ewallets"].add(row_info["ewallet"])
+            if row_info["holder"]:
+                entry["holders"].add(row_info["holder"])
+            if row_info["claim_id"]:
+                entry["claim_ids"].add(row_info["claim_id"])
+            if row_info["claim_date"]:
+                entry["claim_dates"].add(row_info["claim_date"])
+            entry["sales_inc"] = max(entry["sales_inc"], float(row_info["sales_inc"]))
+            entry["min_spend"] = max(entry["min_spend"], float(row_info["min_spend"]))
+            entry["calc_qty"] += int(row_info["calc_qty"])
+            entry["paid_rp"] += float(row_info["paid_rp"])
+            if row_info["fraud_flags"]:
+                entry["fraud_flags"].add(row_info["fraud_flags"])
+            if row_info["note"]:
+                entry["notes"].add(row_info["note"])
 
     rcpt_info = {}
     phone_info = {}
-    for rn_raw, ph_raw, val_rp, merch_raw, stat_raw in zip(
-        valid_vc["receipt_norm"].fillna(""),
-        valid_vc["customer_phone"].fillna(""),
-        valid_vc["_eff_rp"],
-        valid_vc["merchant"].fillna("-"),
-        valid_vc["claim_status"].fillna("-")
-    ):
-        r_norm = str(rn_raw).strip()
-        merch = str(merch_raw)
-        stat = str(stat_raw)
-        if r_norm:
-            for tok in re.split(r"[,;/]+", r_norm):
-                t = tok.strip()
-                if t:
-                    entry = rcpt_info.get(t)
-                    if entry is None:
-                        rcpt_info[t] = {"rp": float(val_rp), "merchants": {merch}, "statuses": {stat}}
-                    else:
-                        entry["rp"] += float(val_rp)
-                        entry["merchants"].add(merch)
-                        entry["statuses"].add(stat)
-        ph = str(ph_raw).strip()
-        if len(ph) >= 8:
-            pentry = phone_info.get(ph)
-            if pentry is None:
-                phone_info[ph] = {"rp": float(val_rp), "merchants": {merch}, "statuses": {stat}}
-            else:
-                pentry["rp"] += float(val_rp)
-                pentry["merchants"].add(merch)
-                pentry["statuses"].add(stat)
+    if not valid_vc.empty:
+        for _, vr in valid_vc.iterrows():
+            r_info = {
+                "rp": _safe_float(vr.get("_eff_rp"), 0.0),
+                "merchant": _clean_str(vr.get("merchant")) or "-",
+                "status": _clean_str(vr.get("claim_status")) or "-",
+                "ewallet": _clean_str(vr.get("ewallet_account")),
+                "holder": _clean_str(vr.get("account_holder_name")),
+                "claim_id": _clean_str(vr.get("claim_id")),
+                "claim_date": _clean_str(vr.get("claim_date")),
+                "sales_inc": _safe_float(vr.get("sales_include_rp"), 0.0),
+                "min_spend": _safe_float(vr.get("applied_min_spend_rp"), 0.0),
+                "calc_qty": int(_safe_float(vr.get("calculated_qty"), 0.0)),
+                "paid_rp": _safe_float(vr.get("recorded_spent_rp"), 0.0),
+                "fraud_flags": _clean_str(vr.get("fraud_flags")),
+                "note": _clean_str(vr.get("note")),
+            }
+            r_norm = _clean_str(vr.get("receipt_norm"))
+            if r_norm:
+                for tok in re.split(r"[,;/]+", r_norm):
+                    t = tok.strip()
+                    if t:
+                        _add_entry(rcpt_info, t, r_info)
+            ph = _clean_str(vr.get("customer_phone"))
+            if len(ph) >= 8:
+                _add_entry(phone_info, ph, r_info)
 
-    rcpt_flat = {k: (v["rp"], ", ".join(sorted(v["merchants"])), ", ".join(sorted(v["statuses"]))) for k, v in rcpt_info.items()}
-    phone_flat = {k: (v["rp"], ", ".join(sorted(v["merchants"])), ", ".join(sorted(v["statuses"])) + " (By Phone)") for k, v in phone_info.items()}
+    def _flatten(v, suffix=""):
+        return (
+            v["rp"],
+            ", ".join(sorted(v["merchants"])) or "-",
+            (", ".join(sorted(v["statuses"])) + suffix) if v["statuses"] else "-",
+            ", ".join(sorted(v["ewallets"])) or "-",
+            ", ".join(sorted(v["holders"])) or "-",
+            ", ".join(sorted(v["claim_ids"])) or "-",
+            ", ".join(sorted(v["claim_dates"])) or "-",
+            v["sales_inc"],
+            v["min_spend"],
+            v["calc_qty"],
+            v["paid_rp"],
+            " | ".join(sorted(v["fraud_flags"])) or "-",
+            " | ".join(sorted(v["notes"])) or "-",
+        )
+
+    rcpt_flat = {k: _flatten(v) for k, v in rcpt_info.items()}
+    phone_flat = {k: _flatten(v, " (By Phone)") for k, v in phone_info.items()}
 
     rn_series = work["no_receipt"].fillna("").astype(str).str.upper().str.replace(r"[\s\-\.]+", "", regex=True)
+    sales_num = pd.to_numeric(work["sales_rp"], errors="coerce").fillna(0.0)
+    rcpt_sales_sum = {}
+    for rn, s_val in zip(rn_series, sales_num):
+        if rn and s_val > 0:
+            rcpt_sales_sum[rn] = rcpt_sales_sum.get(rn, 0.0) + float(s_val)
+
     ph_series = work["customer_phone"].fillna("").astype(str).str.strip()
-
-    v_rps, v_merchs, v_stats = [], [], []
+    rcpt_to_phone_hit = {}
     for rn, ph in zip(rn_series, ph_series):
-        if rn and rn in rcpt_flat:
-            rp, m, s = rcpt_flat[rn]
-            v_rps.append(rp)
-            v_merchs.append(m)
-            v_stats.append(s)
-        elif ph and ph in phone_flat:
-            rp, m, s = phone_flat[ph]
-            v_rps.append(rp)
-            v_merchs.append(m)
-            v_stats.append(s)
-        else:
-            v_rps.append(0.0)
-            v_merchs.append("-")
-            v_stats.append("No Claim")
+        if rn and rn not in rcpt_flat and ph and ph in phone_flat and rn not in rcpt_to_phone_hit:
+            rcpt_to_phone_hit[rn] = phone_flat[ph]
 
-    work["Voucher Earned (Rp)"] = v_rps
-    work["Voucher Merchant"] = v_merchs
-    work["Voucher Status"] = v_stats
+    seen_receipts = set()
+    out_rows = []
+    for rn, ph, dt_str, s_val in zip(rn_series, ph_series, work["tx_date"].fillna("").astype(str), sales_num):
+        is_first_of_rcpt = True
+        if rn:
+            if rn in seen_receipts:
+                is_first_of_rcpt = False
+            else:
+                seen_receipts.add(rn)
+
+        hit = None
+        if rn and rn in rcpt_flat:
+            hit = rcpt_flat[rn]
+        elif ph and ph in phone_flat:
+            hit = phone_flat[ph]
+        elif rn and rn in rcpt_to_phone_hit:
+            hit = rcpt_to_phone_hit[rn]
+
+        if hit is not None:
+            (v_rp, v_merch, v_stat, v_ew, v_hold, v_cid, v_cdate, v_sinc, v_minsp, v_qty, v_paid, v_ff, v_note) = hit
+            if v_sinc <= 0:
+                v_sinc = rcpt_sales_sum.get(rn, float(s_val)) if rn else float(s_val)
+            if v_minsp <= 0 and rules_df is not None and not rules_df.empty:
+                v_minsp, _, _, _ = get_applicable_voucher_rule(dt_str, rules_df)
+            elif v_minsp <= 0:
+                v_minsp = 1500000.0 if dt_str >= "2027-01-02" else 1000000.0
+
+            if is_first_of_rcpt:
+                out_rows.append((v_rp, v_merch, v_stat, v_ew, v_hold, v_cid, v_cdate, v_sinc, v_minsp, v_qty, v_paid, v_ff, v_note))
+            else:
+                out_rows.append((0.0, v_merch, v_stat, v_ew, v_hold, v_cid, v_cdate, 0.0, v_minsp, 0, 0.0, v_ff, v_note))
+        else:
+            fallback_sinc = rcpt_sales_sum.get(rn, float(s_val)) if (rn and is_first_of_rcpt) else (float(s_val) if is_first_of_rcpt else 0.0)
+            if rules_df is not None and not rules_df.empty:
+                fallback_minsp, _, _, _ = get_applicable_voucher_rule(dt_str, rules_df)
+            else:
+                fallback_minsp = 1500000.0 if dt_str >= "2027-01-02" else 1000000.0
+            out_rows.append((0.0, "-", "No Claim", "-", "-", "-", "-", fallback_sinc, fallback_minsp, 0, 0.0, "-", "-"))
+
+    cols_out = [
+        "Voucher Earned (Rp)", "Voucher Merchant", "Voucher Status",
+        "E-Wallet No", "Account Holder Name", "Voucher Claim ID",
+        "Voucher Claim Date", "Sales Include (Rp)",
+        "Min Spend Rule (Rp)", "Voucher Qty",
+        "Voucher Actual Paid (Rp)", "Voucher Fraud Flags", "Voucher Note"
+    ]
+    out_df = pd.DataFrame(out_rows, columns=cols_out, index=work.index)
+    for c in cols_out:
+        work[c] = out_df[c]
     return work
 
 @st.cache_data(ttl=300, show_spinner=False)
 def build_unified_filter_transactions(tx_df, voucher_df, pic_df, include_unsubmitted_pos=False):
-    """
-    Fast cached builder for Filter Transactions & Export.
-    By default loads Store Form Sales + Voucher Claims instantly; optionally merges unsubmitted Partner POS rows.
-    """
     base_df = enrich_transactions_with_vouchers(tx_df, voucher_df)
     if not base_df.empty:
         base_df["Record Source"] = "Store Form"
@@ -2473,24 +2583,59 @@ def build_incentive_excel_bytes(tx_sub, inc_df, sal_df, tier_df, period_label, m
         ws_sum.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 14), 32)
 
     ws_tx = wb.create_sheet("Transactions")
-    tx_cols = [
-        "tx_date", "pic_name", "store_name", "customer_name", "customer_phone",
-        "customer_type", "product", "product_tier", "color_code",
-        "unit_volume", "quantity", "total_volume", "sales_rp", "sales_source",
-        "no_receipt", "gift", "Voucher Earned (Rp)", "Voucher Merchant", "Voucher Status"
+    tx_header_map = [
+        ("tx_id", "Transaction ID"),
+        ("tx_date", "Transaction Date"),
+        ("tx_month", "Month"),
+        ("pic_name", "PIC Name"),
+        ("store_name", "Store Name"),
+        ("customer_name", "Customer Name"),
+        ("customer_phone", "Customer Phone"),
+        ("customer_email", "Customer Email"),
+        ("customer_type", "Customer Type"),
+        ("item_code", "Item Code"),
+        ("product", "Product"),
+        ("product_tier", "Product Tier"),
+        ("color_code", "Color Code"),
+        ("unit_volume", "Unit Volume"),
+        ("quantity", "Quantity"),
+        ("total_volume", "Total Volume"),
+        ("sales_rp", "Sales (Rp)"),
+        ("Sales Include (Rp)", "Sales Include (Rp)"),
+        ("Min Spend Rule (Rp)", "Min Spend Rule (Rp)"),
+        ("sales_source", "Sales Source"),
+        ("no_receipt", "No Receipt"),
+        ("receipt_link", "Receipt Link"),
+        ("gift", "Gift"),
+        ("Voucher Claim ID", "Voucher Claim ID"),
+        ("Voucher Claim Date", "Voucher Claim Date"),
+        ("Voucher Merchant", "Voucher Merchant"),
+        ("E-Wallet No", "E-Wallet No"),
+        ("Account Holder Name", "Account Holder Name"),
+        ("Voucher Qty", "Voucher Qty"),
+        ("Voucher Earned (Rp)", "Voucher Earned (Rp)"),
+        ("Voucher Status", "Voucher Status"),
+        ("Voucher Fraud Flags", "Voucher Fraud Flags"),
+        ("Voucher Note", "Voucher Note"),
     ]
-    tx_export = tx_sub[[c for c in tx_cols if c in tx_sub.columns]].copy()
-    for c_idx, h in enumerate(tx_export.columns, start=1):
-        c = ws_tx.cell(row=1, column=c_idx, value=h.upper())
+    avail_map = [(col, label) for col, label in tx_header_map if col in tx_sub.columns]
+    tx_export = tx_sub[[c for c, _ in avail_map]].copy()
+    if "tx_date" in tx_export.columns:
+        sort_cols = ["tx_date"] + (["tx_timestamp"] if "tx_timestamp" in tx_export.columns else [])
+        tx_export = tx_export.sort_values(sort_cols, ascending=True, na_position="first").reset_index(drop=True)
+
+    rp_cols = {"sales_rp", "Voucher Earned (Rp)", "Voucher Actual Paid (Rp)", "Sales Include (Rp)", "Min Spend Rule (Rp)"}
+    for c_idx, (_, h_label) in enumerate(avail_map, start=1):
+        c = ws_tx.cell(row=1, column=c_idx, value=h_label)
         c.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor=DEEP_TEAL)
         c.alignment = Alignment(horizontal="center", vertical="center")
     for r_idx, (_, r) in enumerate(tx_export.iterrows(), start=2):
-        for c_idx, h in enumerate(tx_export.columns, start=1):
-            c = ws_tx.cell(row=r_idx, column=c_idx, value=r[h])
+        for c_idx, (col_key, _) in enumerate(avail_map, start=1):
+            c = ws_tx.cell(row=r_idx, column=c_idx, value=r[col_key])
             c.font = Font(name="Plus Jakarta Sans", size=9, color=DARK)
             c.border = bdr
-            if h in ("sales_rp", "Voucher Earned (Rp)"):
+            if col_key in rp_cols:
                 c.number_format = '#,##0'
     for col in ws_tx.columns:
         max_len = max((len(str(c.value or "")) for c in col[:80]), default=12)
@@ -2519,27 +2664,49 @@ def build_voucher_excel_bytes(vc_sub):
     ws["A2"] = f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Total Records: {len(vc_sub)}"
     ws["A2"].font = Font(name="Plus Jakarta Sans", size=10, italic=True, color="3D92A1")
 
-    export_cols = [
-        "claim_date", "customer_name", "customer_phone", "store_name", "receipt_no",
-        "merchant", "ewallet_account", "account_holder_name", "sales_include_rp",
-        "applied_min_spend_rp", "calculated_qty", "calculated_voucher_rp",
-        "recorded_spent_rp", "claim_status", "fraud_flags", "note"
+    vc_header_map = [
+        ("claim_id", "Claim ID"),
+        ("claim_timestamp", "Claim Timestamp"),
+        ("claim_date", "Claim Date"),
+        ("claim_month", "Claim Month"),
+        ("customer_name", "Customer Name"),
+        ("customer_phone", "Customer Phone"),
+        ("customer_email", "Customer Email"),
+        ("store_name", "Store Name"),
+        ("receipt_no", "Receipt No"),
+        ("receipt_link", "Receipt Link"),
+        ("merchant", "Merchant"),
+        ("ewallet_account", "E-Wallet No"),
+        ("account_holder_name", "Account Holder Name"),
+        ("sales_include_rp", "Sales Include (Rp)"),
+        ("applied_min_spend_rp", "Applied Min Spend (Rp)"),
+        ("calculated_qty", "Calculated Qty"),
+        ("calculated_voucher_rp", "Calculated Voucher (Rp)"),
+        ("recorded_qty", "Recorded Qty"),
+        ("recorded_spent_rp", "Recorded Spent (Rp)"),
+        ("claim_status", "Claim Status"),
+        ("fraud_flags", "Fraud Flags"),
+        ("note", "Note"),
     ]
-    df_e = vc_sub[[c for c in export_cols if c in vc_sub.columns]].copy()
+    avail_map = [(col, label) for col, label in vc_header_map if col in vc_sub.columns]
+    df_e = vc_sub[[c for c, _ in avail_map]].copy()
+    if "claim_date" in df_e.columns:
+        sort_cols = ["claim_date"] + (["claim_timestamp"] if "claim_timestamp" in df_e.columns else [])
+        df_e = df_e.sort_values(sort_cols, ascending=True, na_position="first").reset_index(drop=True)
 
-    for c_idx, h in enumerate(df_e.columns, start=1):
-        c = ws.cell(row=4, column=c_idx, value=h.upper())
+    for c_idx, (_, h_label) in enumerate(avail_map, start=1):
+        c = ws.cell(row=4, column=c_idx, value=h_label)
         c.font = Font(name="Plus Jakarta Sans", size=10, bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor=DARK)
         c.alignment = Alignment(horizontal="center", vertical="center")
         c.border = Border(left=thin, right=thin, top=med, bottom=med)
 
     for r_idx, (_, r) in enumerate(df_e.iterrows(), start=5):
-        for c_idx, h in enumerate(df_e.columns, start=1):
-            c = ws.cell(row=r_idx, column=c_idx, value=r[h])
+        for c_idx, (col_key, _) in enumerate(avail_map, start=1):
+            c = ws.cell(row=r_idx, column=c_idx, value=r[col_key])
             c.font = Font(name="Plus Jakarta Sans", size=9, color=DARK)
             c.border = bdr
-            if h.endswith("_rp"):
+            if col_key.endswith("_rp"):
                 c.number_format = '#,##0'
 
     for col in ws.columns:
@@ -2809,12 +2976,12 @@ def append_summary_row(df, mode="Sum", label_col=None, avg_cols=None):
     return pd.concat([out, pd.DataFrame([summary_data])], ignore_index=True)
 
 def style_total_row(df_with_total, raw_len):
-    """Highlights the appended TOTAL summary row with adaptive theme contrast."""
+    """Highlights the appended TOTAL summary row with guaranteed visible contrast in both light & dark modes."""
     def _row_css(row):
         if row.name >= raw_len:
             return [
-                "background-color: rgba(65, 189, 181, 0.22); "
-                "color: inherit; "
+                "background-color: #D6F5F2; "
+                "color: #1A202C; "
                 "font-weight: 800; "
                 "border-top: 2px solid #41BDB5;"
             ] * len(row)
@@ -4001,10 +4168,16 @@ elif menu == "E-Wallet Vouchers & Fraud Check":
 
             valid_ew = vc_tmp[vc_tmp["ewallet_norm"].str.len() >= 8].copy()
             if not valid_ew.empty:
-                cust_audit = (
-                    valid_ew.groupby(["ewallet_norm", "merchant"], as_index=False)
-                    .apply(summarize_account_audit, include_groups=False)
-                )
+                try:
+                    cust_audit = (
+                        valid_ew.groupby(["ewallet_norm", "merchant"], as_index=False)
+                        .apply(summarize_account_audit, include_groups=False)
+                    )
+                except TypeError:
+                    cust_audit = (
+                        valid_ew.groupby(["ewallet_norm", "merchant"], as_index=False)
+                        .apply(summarize_account_audit)
+                    )
                 suspicious_ew = cust_audit[cust_audit["Audit_Reason"] != "Clean"].sort_values(
                     ["Claims", "Total_Paid_Rp", "Total_Pending_Rp"], ascending=[False, False, False]
                 )
@@ -4125,20 +4298,27 @@ elif menu == "Filter Transactions & Export":
                 use_container_width=True
             )
         with ec2:
+            csv_export_df = df_q.drop(columns=["fingerprint"], errors="ignore").copy()
+            if "tx_date" in csv_export_df.columns:
+                sc = ["tx_date"] + (["tx_timestamp"] if "tx_timestamp" in csv_export_df.columns else [])
+                csv_export_df = csv_export_df.sort_values(sc, ascending=True, na_position="first").reset_index(drop=True)
+            csv_export_df = csv_export_df.rename(columns=lambda x: x.replace("_", " ").title())
             st.download_button(
                 "Download Filtered CSV (.csv)",
-                data=df_to_csv_bytes(df_q.drop(columns=["fingerprint"], errors="ignore")),
+                data=df_to_csv_bytes(csv_export_df),
                 file_name="Filtered_Sales_Transactions.csv",
                 mime="text/csv",
                 use_container_width=True
             )
 
         show_cols = [
-            "tx_date", "Record Source", "pic_name", "store_name", "customer_name", "customer_phone",
-            "customer_type", "product", "product_tier", "color_code",
-            "unit_volume", "quantity", "total_volume", "sales_rp",
-            "Voucher Earned (Rp)", "Voucher Merchant", "Voucher Status",
-            "no_receipt", "gift", "receipt_link"
+            "tx_id", "tx_date", "tx_month", "pic_name", "store_name", "customer_name", "customer_phone",
+            "customer_email", "customer_type", "item_code", "product", "product_tier", "color_code",
+            "unit_volume", "quantity", "total_volume", "sales_rp", "Sales Include (Rp)", "Min Spend Rule (Rp)",
+            "sales_source", "no_receipt", "receipt_link", "gift",
+            "Voucher Claim ID", "Voucher Claim Date", "Voucher Merchant", "E-Wallet No",
+            "Account Holder Name", "Voucher Qty", "Voucher Earned (Rp)",
+            "Voucher Status", "Voucher Fraud Flags", "Voucher Note"
         ]
         for c in show_cols:
             if c not in df_q.columns:
@@ -4167,16 +4347,26 @@ elif menu == "Filter Transactions & Export":
                 "quantity": st.column_config.NumberColumn("Qty", format="%.0f"),
                 "total_volume": st.column_config.NumberColumn("Total Vol", format="%.1f"),
                 "sales_rp": st.column_config.NumberColumn("Sales (Rp)", format="Rp %,d"),
-                "Voucher Earned (Rp)": st.column_config.NumberColumn("E-Wallet Voucher", format="Rp %,d"),
+                "Voucher Claim ID": st.column_config.TextColumn("Claim ID", width="small"),
+                "Voucher Claim Date": st.column_config.TextColumn("Claim Date", width="small"),
+                "Voucher Earned (Rp)": st.column_config.NumberColumn("Voucher Earned", format="Rp %,d"),
+                "Voucher Actual Paid (Rp)": st.column_config.NumberColumn("Actual Paid", format="Rp %,d"),
                 "Voucher Merchant": st.column_config.TextColumn("Merchant", width="small"),
+                "E-Wallet No": st.column_config.TextColumn("E-Wallet No", width="medium"),
+                "Account Holder Name": st.column_config.TextColumn("Account Holder Name", width="medium"),
+                "Sales Include (Rp)": st.column_config.NumberColumn("Sales Include (Rp)", format="Rp %,d"),
+                "Min Spend Rule (Rp)": st.column_config.NumberColumn("Min Spend Rule (Rp)", format="Rp %,d"),
+                "Voucher Qty": st.column_config.NumberColumn("Calc Qty", format="%d"),
                 "Voucher Status": st.column_config.TextColumn("Voucher Status", width="small"),
+                "Voucher Fraud Flags": st.column_config.TextColumn("Fraud Flags", width="medium"),
+                "Voucher Note": st.column_config.TextColumn("Voucher Note", width="medium"),
                 "no_receipt": st.column_config.TextColumn("Receipt No", width="small"),
                 "gift": st.column_config.TextColumn("Gift", width="small"),
                 "receipt_link": st.column_config.LinkColumn("Receipt", display_text="View Receipt", width="small"),
             }
         )
         sel_tx_rows = [i for i in tx_event.selection.rows if i < len(df_q)]
-        render_selection_inspector(df_q, sel_tx_rows, ["sales_rp", "total_volume", "quantity", "Voucher Earned (Rp)"], "sales_rp", "tx_sel")
+        render_selection_inspector(df_q, sel_tx_rows, ["sales_rp", "total_volume", "quantity", "Voucher Earned (Rp)", "Voucher Actual Paid (Rp)"], "sales_rp", "tx_sel")
 
 # ==============================================================================
 # PAGE 5: UPLOAD & UPDATE EXCEL DATA (SALES, PARTNER POS & E-WALLET VOUCHERS)
@@ -4339,405 +4529,499 @@ elif menu == "Upload & Update Excel Data":
         with m_c2:
             cleanup_targets = st.multiselect(
                 "Tables to Clean:",
-                options=["Sales Transactions", "E-Wallet Voucher Claims", "Partner POS Sales", "Event Cost Ledger"],
-                default=["Sales Transactions", "E-Wallet Voucher Claims", "Partner POS Sales", "Event Cost Ledger"],
+                options=["Sales Transactions", "E-Wallet Voucher Claims", "Partner POS Cache", "Event Cost Ledger"],
+                default=["Sales Transactions", "E-Wallet Voucher Claims", "Partner POS Cache", "Event Cost Ledger"],
                 key="cleanup_tables_sel"
             )
         with m_c3:
             st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
-            confirm_del = st.checkbox("Confirm permanent deletion", value=False, key="chk_confirm_cleanup")
+            do_cleanup = st.button("Delete Historical Data <= Cutoff", use_container_width=True, key="btn_cleanup_hist")
 
-        c_preview = str(cutoff_month).strip()[:7]
-        if re.match(r"^\d{4}-\d{2}$", c_preview):
-            conn_prev = get_db_conn()
-            cnt_s = conn_prev.execute("SELECT COUNT(*) FROM sales_transactions WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_preview,)).fetchone()[0]
-            cnt_v = conn_prev.execute("SELECT COUNT(*) FROM voucher_claims WHERE TRIM(claim_month) != '' AND SUBSTR(TRIM(claim_month), 1, 7) <= ?", (c_preview,)).fetchone()[0]
-            cnt_p = conn_prev.execute("SELECT COUNT(*) FROM partner_pos_sales WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_preview,)).fetchone()[0]
-            cnt_l = conn_prev.execute("SELECT COUNT(*) FROM event_cost_ledger WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_preview,)).fetchone()[0]
-            conn_prev.close()
-            st.caption(
-                f"Records currently matching `<= {c_preview}`: **Sales:** {cnt_s:,} | **Vouchers:** {cnt_v:,} | "
-                f"**Partner POS:** {cnt_p:,} | **Cost Ledger:** {cnt_l:,}"
-            )
-
-        if st.button("Delete Historical Data <= Cutoff Month", type="primary"):
-            c_str = str(cutoff_month).strip()[:7]
-            if not re.match(r"^\d{4}-\d{2}$", c_str):
-                st.error("Please enter a valid month format `YYYY-MM` (for example: `2026-09`).")
-            elif not confirm_del:
-                st.warning("Please tick **Confirm permanent deletion** first.")
+        if do_cleanup:
+            cut_s = str(cutoff_month).strip()[:7]
+            if not re.match(r"^\d{4}-\d{2}$", cut_s):
+                st.error("Please enter a valid month format `YYYY-MM`, for example `2026-09`.")
             elif not cleanup_targets:
-                st.warning("Please select at least one table to clean.")
+                st.warning("Select at least one table to clean.")
             else:
-                conn_cl = get_db_conn()
-                del_stmts = []
-                del_labels = []
+                conn = get_db_conn()
+                stmts = []
+                labels = []
                 if "Sales Transactions" in cleanup_targets:
-                    del_stmts.append(("DELETE FROM sales_transactions WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_str,)))
-                    del_labels.append("Sales")
+                    stmts.append(("DELETE FROM sales_transactions WHERE tx_month != '' AND tx_month <= ?", [cut_s]))
+                    labels.append("Sales")
                 if "E-Wallet Voucher Claims" in cleanup_targets:
-                    del_stmts.append(("DELETE FROM voucher_claims WHERE TRIM(claim_month) != '' AND SUBSTR(TRIM(claim_month), 1, 7) <= ?", (c_str,)))
-                    del_labels.append("Vouchers")
-                if "Partner POS Sales" in cleanup_targets:
-                    del_stmts.append(("DELETE FROM partner_pos_sales WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_str,)))
-                    del_labels.append("Partner POS")
+                    stmts.append(("DELETE FROM voucher_claims WHERE claim_month != '' AND claim_month <= ?", [cut_s]))
+                    labels.append("Vouchers")
+                if "Partner POS Cache" in cleanup_targets:
+                    stmts.append(("DELETE FROM partner_pos_sales WHERE tx_month != '' AND tx_month <= ?", [cut_s]))
+                    labels.append("Partner POS")
                 if "Event Cost Ledger" in cleanup_targets:
-                    del_stmts.append(("DELETE FROM event_cost_ledger WHERE TRIM(tx_month) != '' AND SUBSTR(TRIM(tx_month), 1, 7) <= ?", (c_str,)))
-                    del_labels.append("Cost Ledger")
-                del_counts = db_exec_counts(del_stmts, conn_cl)
-                deleted_summary = [f"{lbl}: {cnt:,}" for lbl, cnt in zip(del_labels, del_counts)]
-
-                rem_rules, rem_vc, rem_sales, rem_pos = db_read_batch([
-                    ("SELECT * FROM voucher_rules", None),
-                    ("SELECT * FROM voucher_claims", None),
-                    ("SELECT no_receipt, sales_rp FROM sales_transactions", None),
-                    ("SELECT rcpt_norm, amt_num FROM partner_pos_sales", None),
-                ], conn_cl)
-                if not rem_vc.empty:
-                    recomp_rem = recompute_voucher_security_and_values(rem_vc, rem_rules, sales_df=rem_sales, partner_pos_df=rem_pos)
-                    db_to_sql(recomp_rem, "voucher_claims", conn_cl, if_exists="replace", index=False)
-
-                conn_cl.commit()
-                conn_cl.close()
+                    stmts.append(("DELETE FROM event_cost_ledger WHERE tx_month != '' AND tx_month <= ?", [cut_s]))
+                    labels.append("Cost Ledger")
+                counts = db_exec_counts(stmts, conn)
+                summary = [f"{lbl}: {cnt:,}" for lbl, cnt in zip(labels, counts)]
+                if "Sales Transactions" in cleanup_targets or "Partner POS Cache" in cleanup_targets or "E-Wallet Voucher Claims" in cleanup_targets:
+                    rules_now, vc_now, tx_now, pos_now = db_read_batch([
+                        ("SELECT * FROM voucher_rules", None),
+                        ("SELECT * FROM voucher_claims", None),
+                        ("SELECT no_receipt, sales_rp FROM sales_transactions", None),
+                        ("SELECT rcpt_norm, amt_num FROM partner_pos_sales", None),
+                    ], conn)
+                    if not vc_now.empty:
+                        recomp = recompute_voucher_security_and_values(vc_now, rules_now, sales_df=tx_now, partner_pos_df=pos_now)
+                        db_to_sql(recomp, "voucher_claims", conn, if_exists="replace", index=False)
+                conn.commit()
+                conn.close()
                 st.cache_data.clear()
-                msg_done = f"Cleanup complete for `<= {c_str}` - Deleted ({', '.join(deleted_summary)}) and recalculated voucher security checks."
-                st.session_state["cleanup_last_msg"] = msg_done
-                st.toast(msg_done)
+                st.session_state["cleanup_last_msg"] = f"Deleted records <= {cut_s} -> {', '.join(summary)}"
                 st.rerun()
 
-    with st.expander("Database & Partner POS Receipt Inspector (Verify Uploaded Receipts)", expanded=False):
-        conn_diag = get_db_conn()
-        pos_diag = db_read_sql("SELECT receipt_no_raw, rcpt_norm, item_raw, amt_num, qty_num FROM partner_pos_sales", conn_diag)
-        tx_diag = db_read_sql("SELECT tx_date, pic_name, store_name, customer_name, product, no_receipt, sales_rp, sales_source FROM sales_transactions", conn_diag)
-        conn_diag.close()
-
-        d1, d2 = st.columns(2)
-        with d1:
-            st.metric("Partner POS Rows Stored in DB", f"{len(pos_diag):,}")
-        with d2:
-            st.metric("Store Form Sales Rows Stored in DB", f"{len(tx_diag):,}")
-
-        diag_q = st.text_input("Search Receipt No across BOTH Store Form DB & Partner POS DB:", placeholder="e.g. BY02219510", key="diag_rcpt_search")
-        if diag_q.strip():
-            qn = normalize_receipt_no(diag_q)
-            p_hits = pos_diag[pos_diag["rcpt_norm"].str.contains(qn, na=False)] if not pos_diag.empty else pd.DataFrame()
-            t_hits = tx_diag[tx_diag["no_receipt"].apply(normalize_receipt_no).str.contains(qn, na=False)] if not tx_diag.empty else pd.DataFrame()
-            st.write(f"**Partner POS Matches ({len(p_hits)}):**")
-            st.dataframe(p_hits, use_container_width=True, hide_index=True)
-            st.write(f"**Store Form Sales Matches ({len(t_hits)}):**")
-            st.dataframe(t_hits, use_container_width=True, hide_index=True)
-        elif not pos_diag.empty:
-            st.caption("Sample rows currently stored in Partner POS DB:")
-            st.dataframe(pos_diag.head(10), use_container_width=True, hide_index=True)
+        st.markdown("---")
+        clr_c1, clr_c2 = st.columns([2.2, 1.4])
+        with clr_c1:
+            st.caption("Need to wipe the entire database and start clean? Tick the confirmation checkbox, then click Clear All.")
+            confirm_wipe = st.checkbox("Confirm permanent deletion of Sales, Vouchers, Partner POS & Cost Ledger", key="chk_confirm_wipe")
+        with clr_c2:
+            if st.button("Clear Entire Database", disabled=not confirm_wipe, use_container_width=True, key="btn_wipe_all"):
+                conn = get_db_conn()
+                db_exec_counts([
+                    ("DELETE FROM sales_transactions", None),
+                    ("DELETE FROM voucher_claims", None),
+                    ("DELETE FROM partner_pos_sales", None),
+                    ("DELETE FROM event_cost_ledger", None),
+                ], conn)
+                conn.commit()
+                conn.close()
+                st.cache_data.clear()
+                st.session_state["cleanup_last_msg"] = "Database cleared completely (Sales, Vouchers, Partner POS & Cost Ledger are now empty)."
+                st.rerun()
 
 # ==============================================================================
-# PAGE 5B: MANAGE DATA (EDIT, DELETE & REMOVE DUPLICATES)
+# PAGE 6: MANAGE DATA (EDIT & DELETE)
 # ==============================================================================
 elif menu == "Manage Data (Edit & Delete)":
-    render_hdr("Manage Data: Edit, Delete & Remove Duplicates")
-    st.caption(
-        "All changes are applied directly to the active database (Turso Cloud or Local SQLite) "
-        "and automatically clear cache & recalculate voucher security checks."
-    )
-
-    tab_sales, tab_vc, tab_pos = st.tabs([
-        "Sales Transactions",
-        "E-Wallet Voucher Claims",
-        "Partner POS Sales"
+    render_hdr("Manage Database Records (Inline Edit & Safe Deletion)")
+    mtab1, mtab2, mtab3 = st.tabs([
+        "1. Sales Transactions",
+        "2. E-Wallet Voucher Claims",
+        "3. Event Cost Ledger"
     ])
 
-    # --------------------------------------------------------------------------
-    # TAB 1: SALES TRANSACTIONS
-    # --------------------------------------------------------------------------
-    with tab_sales:
-        conn_s = get_db_conn()
-        df_s = db_read_sql(
-            "SELECT * FROM sales_transactions ORDER BY tx_date DESC, tx_timestamp DESC",
-            conn_s
-        )
-        conn_s.close()
-
-        if df_s.empty:
-            st.info("No sales transactions found in the database.")
+    with mtab1:
+        if tx_all.empty:
+            st.info("No sales transactions available.")
         else:
-            with st.expander("Remove Duplicate Sales Rows", expanded=True):
-                s_work = df_s.copy()
-                s_work["_rcpt_n"] = s_work["no_receipt"].apply(normalize_receipt_no)
-                s_work["_prod_n"] = s_work["product"].fillna("").astype(str).str.strip().str.upper()
-                s_work["_col_n"] = s_work["color_code"].fillna("").astype(str).str.strip().str.upper()
-                s_work["_qty_n"] = pd.to_numeric(s_work["quantity"], errors="coerce").fillna(0.0).round(2)
-                s_work["_dt_k"] = np.where(s_work["_rcpt_n"] == "", s_work["tx_date"].fillna(""), "")
+            mc1, mc2, mc3, mc4 = st.columns([1.2, 1.1, 1.1, 1.4])
+            with mc1:
+                m_months = ["All Months"] + sorted([m for m in tx_all["tx_month"].dropna().unique() if m], reverse=True)
+                sel_m_tx = st.selectbox("Filter Month:", m_months, key="mgmt_tx_month")
+            with mc2:
+                m_stores = ["All Stores"] + sorted([s for s in tx_all["store_name"].dropna().unique() if s])
+                sel_s_tx = st.selectbox("Filter Store:", m_stores, key="mgmt_tx_store")
+            with mc3:
+                m_pics = ["All PICs"] + sorted([p for p in tx_all["pic_name"].dropna().unique() if p])
+                sel_p_tx = st.selectbox("Filter PIC:", m_pics, key="mgmt_tx_pic")
+            with mc4:
+                m_kw_tx = st.text_input("Search Receipt / Customer / Product:", key="mgmt_tx_kw")
 
-                dup_keys = ["_rcpt_n", "_dt_k", "_prod_n", "_col_n", "_qty_n"]
-                s_work["_has_rp"] = (pd.to_numeric(s_work["sales_rp"], errors="coerce").fillna(0.0) > 0).astype(int)
-                s_sorted = s_work.sort_values(["_has_rp", "sales_rp", "tx_timestamp"], ascending=[False, False, False])
-                dup_sales_df = s_sorted[s_sorted.duplicated(subset=dup_keys, keep="first")].copy()
-
-                if dup_sales_df.empty:
-                    st.success("No duplicate sales rows detected.")
-                else:
-                    st.warning(
-                        f"Found **{len(dup_sales_df)}** duplicate row(s) based on Receipt No, Product, Color Code & Qty "
-                        f"(keeping the row with the highest Sales Rp / latest timestamp)."
-                    )
-                    st.dataframe(
-                        dup_sales_df[["tx_id", "tx_date", "pic_name", "store_name", "no_receipt", "product", "color_code", "quantity", "sales_rp"]],
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                    if st.button("Delete All Duplicate Sales Rows", type="primary", key="btn_dedup_sales"):
-                        ids_to_del = dup_sales_df["tx_id"].tolist()
-                        conn_d = get_db_conn()
-                        db_delete_by_ids("sales_transactions", "tx_id", ids_to_del, conn_d)
-                        conn_d.commit()
-                        conn_d.close()
-                        st.cache_data.clear()
-                        st.toast(f"Deleted {len(ids_to_del)} duplicate sales row(s).")
-                        st.rerun()
-
-            st.divider()
-
-            s_q = st.text_input("Search Sales (tx_id, Receipt No, Customer, Product, PIC):", key="md_sales_q")
-            df_s_view = df_s.copy()
-            if s_q.strip():
-                kq = s_q.strip().lower()
-                df_s_view = df_s_view[
-                    df_s_view["tx_id"].str.lower().str.contains(kq, na=False) |
-                    df_s_view["no_receipt"].str.lower().str.contains(kq, na=False) |
-                    df_s_view["customer_name"].str.lower().str.contains(kq, na=False) |
-                    df_s_view["product"].str.lower().str.contains(kq, na=False) |
-                    df_s_view["pic_name"].str.lower().str.contains(kq, na=False)
+            tx_m = tx_all.copy()
+            if sel_m_tx != "All Months":
+                tx_m = tx_m[tx_m["tx_month"] == sel_m_tx]
+            if sel_s_tx != "All Stores":
+                tx_m = tx_m[tx_m["store_name"] == sel_s_tx]
+            if sel_p_tx != "All PICs":
+                tx_m = tx_m[tx_m["pic_name"] == sel_p_tx]
+            if m_kw_tx.strip():
+                k = m_kw_tx.strip().lower()
+                tx_m = tx_m[
+                    tx_m["no_receipt"].fillna("").str.lower().str.contains(k, na=False) |
+                    tx_m["customer_name"].fillna("").str.lower().str.contains(k, na=False) |
+                    tx_m["product"].fillna("").str.lower().str.contains(k, na=False) |
+                    tx_m["tx_id"].fillna("").str.lower().str.contains(k, na=False)
                 ]
 
-            st.caption(f"Showing up to 200 of {len(df_s_view):,} matching row(s) in bulk selector. Use search above to narrow down, then tick **Select** to delete.")
-            bulk_s = df_s_view[["tx_id", "tx_date", "pic_name", "store_name", "no_receipt", "customer_name", "product", "quantity", "total_volume", "sales_rp"]].head(200).copy()
-            bulk_s.insert(0, "Select", False)
-            ed_bulk_s = st.data_editor(
-                bulk_s,
+            if "mgmt_tx_msg" in st.session_state and st.session_state["mgmt_tx_msg"]:
+                st.success(st.session_state.pop("mgmt_tx_msg"))
+
+            st.caption(f"Showing **{len(tx_m):,}** sales records. Tick **Delete** or edit fields directly, then click Save or Delete below.")
+            select_all_tx_del = st.checkbox("Select All Filtered Sales Rows for Deletion", value=False, key="chk_all_tx_del")
+            tx_edit_cols = [
+                "tx_id", "tx_date", "tx_month", "pic_name", "store_name", "customer_name",
+                "no_receipt", "product", "product_tier", "color_code", "unit_volume", "quantity",
+                "total_volume", "sales_rp", "sales_source"
+            ]
+            tx_ed_src = tx_m[tx_edit_cols].copy()
+            tx_ed_src.insert(0, "Delete", select_all_tx_del)
+            edited_tx_m = st.data_editor(
+                tx_ed_src,
                 use_container_width=True,
                 hide_index=True,
-                disabled=[c for c in bulk_s.columns if c != "Select"],
-                key="ed_bulk_del_sales"
+                disabled=["tx_id"],
+                column_config={
+                    "Delete": st.column_config.CheckboxColumn("Delete", width="small", default=False),
+                    "tx_id": st.column_config.TextColumn("TX ID", width="small"),
+                    "tx_date": st.column_config.TextColumn("Date", width="small"),
+                    "tx_month": st.column_config.TextColumn("Month", width="small"),
+                    "pic_name": st.column_config.TextColumn("PIC Name", width="medium"),
+                    "store_name": st.column_config.TextColumn("Store", width="medium"),
+                    "customer_name": st.column_config.TextColumn("Customer", width="medium"),
+                    "no_receipt": st.column_config.TextColumn("Receipt No", width="small"),
+                    "product": st.column_config.TextColumn("Product", width="large"),
+                    "product_tier": st.column_config.SelectboxColumn("Tier", options=["Premium", "Medium"], width="small"),
+                    "color_code": st.column_config.TextColumn("Color Code", width="small"),
+                    "unit_volume": st.column_config.NumberColumn("Vol", format="%.2f"),
+                    "quantity": st.column_config.NumberColumn("Qty", format="%.2f"),
+                    "total_volume": st.column_config.NumberColumn("Total Vol", format="%.2f"),
+                    "sales_rp": st.column_config.NumberColumn("Sales (Rp)", format="Rp %,d"),
+                    "sales_source": st.column_config.TextColumn("Source", width="small"),
+                },
+                key="ed_mgmt_tx"
             )
-            sel_s_ids = ed_bulk_s[ed_bulk_s["Select"] == True]["tx_id"].tolist()
-            if st.button(f"Delete Selected Sales ({len(sel_s_ids)})", disabled=(len(sel_s_ids) == 0), key="btn_bulk_del_sales"):
-                conn_d = get_db_conn()
-                db_delete_by_ids("sales_transactions", "tx_id", sel_s_ids, conn_d)
-                conn_d.commit()
-                conn_d.close()
-                st.cache_data.clear()
-                st.toast(f"Deleted {len(sel_s_ids)} sales row(s).")
-                st.rerun()
 
-            st.divider()
+            del_tx_ids = edited_tx_m[edited_tx_m["Delete"] == True]["tx_id"].tolist()
+            b_tx1, b_tx2, _ = st.columns([1.3, 1.4, 2.0])
+            with b_tx1:
+                if st.button("Save Edited Sales Rows", type="primary", use_container_width=True, key="btn_save_mgmt_tx"):
+                    orig_tx_map = {str(r["tx_id"]): r for _, r in tx_m.iterrows()}
+                    upd_params = []
+                    for _, r in edited_tx_m.iterrows():
+                        tid = str(r["tx_id"])
+                        if tid in del_tx_ids:
+                            continue
+                        o = orig_tx_map.get(tid)
+                        if o is None:
+                            continue
+                        new_date = _clean_str(r["tx_date"])
+                        new_month = _clean_str(r["tx_month"]) or (new_date[:7] if len(new_date) >= 7 else "")
+                        new_pic = _clean_str(r["pic_name"])
+                        new_store = _clean_str(r["store_name"])
+                        new_cust = _clean_str(r["customer_name"])
+                        new_rcpt = _clean_str(r["no_receipt"])
+                        new_prod = _clean_str(r["product"])
+                        new_tier = _clean_str(r["product_tier"]) or "Premium"
+                        new_col = _clean_str(r["color_code"])
+                        new_uvol = _safe_float(r["unit_volume"], 0.0)
+                        new_qty = _safe_float(r["quantity"], 1.0)
+                        new_tvol = _safe_float(r["total_volume"], new_uvol * new_qty)
+                        new_rp = _safe_float(r["sales_rp"], 0.0)
+                        new_src = _clean_str(r["sales_source"]) or "Manual Edit"
 
-            st.markdown("**Edit or Delete Single Sales Row**")
-            s_id_opts = df_s_view["tx_id"].tolist()
-            if s_id_opts:
-                sel_tid = st.selectbox("Select tx_id:", s_id_opts, key="sel_edit_tx_id")
-                r_s = df_s_view[df_s_view["tx_id"] == sel_tid].iloc[0]
+                        old_tuple = (
+                            _clean_str(o["tx_date"]), _clean_str(o["tx_month"]), _clean_str(o["pic_name"]),
+                            _clean_str(o["store_name"]), _clean_str(o["customer_name"]), _clean_str(o["no_receipt"]),
+                            _clean_str(o["product"]), _clean_str(o["product_tier"]), _clean_str(o["color_code"]),
+                            _safe_float(o["unit_volume"]), _safe_float(o["quantity"]), _safe_float(o["total_volume"]),
+                            _safe_float(o["sales_rp"]), _clean_str(o["sales_source"])
+                        )
+                        new_tuple = (
+                            new_date, new_month, new_pic, new_store, new_cust, new_rcpt,
+                            new_prod, new_tier, new_col, new_uvol, new_qty, new_tvol, new_rp, new_src
+                        )
+                        if new_tuple != old_tuple:
+                            upd_params.append((*new_tuple, tid))
 
-                with st.form("form_edit_sales"):
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        e_date = st.text_input("Date (YYYY-MM-DD)", value=str(r_s.get("tx_date", "")))
-                        e_pic = st.text_input("PIC Name", value=str(r_s.get("pic_name", "")))
-                        e_store = st.text_input("Store Name", value=str(r_s.get("store_name", "")))
-                        e_rcpt = st.text_input("No. Receipt", value=str(r_s.get("no_receipt", "")))
-                    with c2:
-                        e_cust = st.text_input("Customer Name", value=str(r_s.get("customer_name", "")))
-                        e_phone = st.text_input("Customer Phone", value=str(r_s.get("customer_phone", "")))
-                        e_prod = st.text_input("Product", value=str(r_s.get("product", "")))
-                        e_color = st.text_input("Color Code", value=str(r_s.get("color_code", "")))
-                    with c3:
-                        e_qty = st.number_input("Quantity", value=float(r_s.get("quantity") or 0.0), step=1.0)
-                        e_uvol = st.number_input("Unit Volume", value=float(r_s.get("unit_volume") or 0.0), step=0.5)
-                        e_sales = st.number_input("Sales (Rp)", value=float(r_s.get("sales_rp") or 0.0), step=10000.0)
-                        tier_opts = ["Premium", "Medium"]
-                        curr_t = str(r_s.get("product_tier", "Premium"))
-                        e_tier = st.selectbox("Product Tier", tier_opts, index=tier_opts.index(curr_t) if curr_t in tier_opts else 0)
-
-                    b1, b2 = st.columns(2)
-                    save_s = b1.form_submit_button("Save Changes", type="primary", use_container_width=True)
-                    del_s = b2.form_submit_button("Delete This Row", use_container_width=True)
-
-                    if save_s:
-                        e_month = e_date.strip()[:7] if len(e_date.strip()) >= 7 else ""
-                        e_tvol = float(e_qty) * float(e_uvol)
-                        conn_u = get_db_conn()
-                        conn_u.execute("""
-                            UPDATE sales_transactions
-                            SET tx_date=?, tx_month=?, pic_name=?, store_name=?, no_receipt=?,
-                                customer_name=?, customer_phone=?, product=?, color_code=?,
-                                quantity=?, unit_volume=?, total_volume=?, sales_rp=?, product_tier=?
-                            WHERE tx_id=?
-                        """, (
-                            e_date.strip(), e_month, e_pic.strip(), e_store.strip(), e_rcpt.strip(),
-                            e_cust.strip(), clean_phone(e_phone), e_prod.strip(), e_color.strip(),
-                            float(e_qty), float(e_uvol), e_tvol, float(e_sales), e_tier, str(sel_tid)
-                        ))
-                        conn_u.commit()
-                        conn_u.close()
+                    if upd_params:
+                        conn = get_db_conn()
+                        conn.executemany(
+                            "UPDATE sales_transactions SET tx_date=?, tx_month=?, pic_name=?, store_name=?, customer_name=?, "
+                            "no_receipt=?, product=?, product_tier=?, color_code=?, unit_volume=?, quantity=?, total_volume=?, "
+                            "sales_rp=?, sales_source=? WHERE tx_id=?",
+                            upd_params
+                        )
+                        conn.commit()
+                        conn.close()
                         st.cache_data.clear()
-                        st.toast(f"Updated {sel_tid}.")
+                        st.session_state["mgmt_tx_msg"] = f"Saved edits to {len(upd_params):,} sales row(s)!"
                         st.rerun()
+                    else:
+                        st.info("No modified rows detected.")
+            with b_tx2:
+                if st.button(f"Delete Checked Sales ({len(del_tx_ids)})", disabled=not del_tx_ids, use_container_width=True, key="btn_del_mgmt_tx"):
+                    conn = get_db_conn()
+                    real_deleted = db_delete_by_ids("sales_transactions", "tx_id", del_tx_ids, conn)
+                    conn.commit()
+                    conn.close()
+                    st.cache_data.clear()
+                    st.session_state["mgmt_tx_msg"] = f"Deleted {real_deleted:,} sales transaction(s)!"
+                    st.rerun()
 
-                    if del_s:
-                        conn_u = get_db_conn()
-                        conn_u.execute("DELETE FROM sales_transactions WHERE tx_id = ?", (str(sel_tid),))
-                        conn_u.commit()
-                        conn_u.close()
-                        st.cache_data.clear()
-                        st.toast(f"Deleted {sel_tid}.")
-                        st.rerun()
-
-    # --------------------------------------------------------------------------
-    # TAB 2: E-WALLET VOUCHER CLAIMS
-    # --------------------------------------------------------------------------
-    with tab_vc:
-        conn_v = get_db_conn()
-        df_v = db_read_sql("SELECT * FROM voucher_claims ORDER BY claim_timestamp DESC", conn_v)
-        conn_v.close()
-
-        if df_v.empty:
-            st.info("No voucher claims found in the database.")
+    with mtab2:
+        if voucher_all.empty:
+            st.info("No E-Wallet voucher claims available.")
         else:
-            with st.expander("Remove Duplicate Voucher Claims", expanded=True):
-                v_sorted = df_v.sort_values("claim_timestamp", ascending=False).copy()
-                v_sorted["_rn"] = v_sorted["receipt_norm"].fillna("").astype(str).str.strip()
-                v_sorted["_ew"] = v_sorted["ewallet_norm"].fillna("").astype(str).str.strip()
-                dup_vc_df = v_sorted[v_sorted.duplicated(subset=["_rn", "_ew"], keep="first") & (v_sorted["_rn"] != "")].copy()
+            vm1, vm2, vm3 = st.columns([1.2, 1.2, 1.6])
+            with vm1:
+                v_months_m = ["All Months"] + sorted([m for m in voucher_all["claim_month"].dropna().unique() if m], reverse=True)
+                sel_m_vc = st.selectbox("Filter Month:", v_months_m, key="mgmt_vc_month")
+            with vm2:
+                sel_st_vc = st.selectbox("Filter Status:", ["All Statuses", "Pending", "Done", "Duplicate", "Rejected"], key="mgmt_vc_status")
+            with vm3:
+                m_kw_vc = st.text_input("Search Customer / Receipt / E-Wallet:", key="mgmt_vc_kw")
 
-                if dup_vc_df.empty:
-                    st.success("No duplicate voucher claims detected.")
-                else:
-                    st.warning(f"Found **{len(dup_vc_df)}** duplicate voucher claim(s) (same Receipt No & E-Wallet).")
-                    st.dataframe(
-                        dup_vc_df[["claim_id", "claim_date", "customer_name", "receipt_no", "merchant", "ewallet_account", "claim_status"]],
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                    if st.button("Delete All Duplicate Voucher Claims", type="primary", key="btn_dedup_vc"):
-                        v_ids = dup_vc_df["claim_id"].tolist()
-                        conn_d = get_db_conn()
-                        db_delete_by_ids("voucher_claims", "claim_id", v_ids, conn_d)
-                        conn_d.commit()
-                        conn_d.close()
-                        st.cache_data.clear()
-                        st.toast(f"Deleted {len(v_ids)} duplicate voucher claim(s).")
-                        st.rerun()
-
-            st.divider()
-            v_q = st.text_input("Search Voucher (claim_id, Receipt No, Customer, E-Wallet):", key="md_vc_q")
-            df_v_view = df_v.copy()
-            if v_q.strip():
-                kq = v_q.strip().lower()
-                df_v_view = df_v_view[
-                    df_v_view["claim_id"].str.lower().str.contains(kq, na=False) |
-                    df_v_view["receipt_no"].str.lower().str.contains(kq, na=False) |
-                    df_v_view["customer_name"].str.lower().str.contains(kq, na=False) |
-                    df_v_view["ewallet_account"].str.lower().str.contains(kq, na=False)
+            vc_m = voucher_all.copy()
+            if sel_m_vc != "All Months":
+                vc_m = vc_m[vc_m["claim_month"] == sel_m_vc]
+            if sel_st_vc != "All Statuses":
+                vc_m = vc_m[vc_m["claim_status"] == sel_st_vc]
+            if m_kw_vc.strip():
+                k = m_kw_vc.strip().lower()
+                vc_m = vc_m[
+                    vc_m["customer_name"].fillna("").str.lower().str.contains(k, na=False) |
+                    vc_m["receipt_no"].fillna("").str.lower().str.contains(k, na=False) |
+                    vc_m["ewallet_account"].fillna("").str.lower().str.contains(k, na=False) |
+                    vc_m["claim_id"].fillna("").str.lower().str.contains(k, na=False)
                 ]
 
-            v_opts = df_v_view["claim_id"].tolist()
-            if v_opts:
-                sel_cid = st.selectbox("Select claim_id to Edit / Delete:", v_opts, key="sel_edit_vc_id")
-                r_v = df_v_view[df_v_view["claim_id"] == sel_cid].iloc[0]
+            if "mgmt_vc_msg" in st.session_state and st.session_state["mgmt_vc_msg"]:
+                st.success(st.session_state.pop("mgmt_vc_msg"))
 
-                with st.form("form_edit_vc"):
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        ev_name = st.text_input("Customer Name", value=str(r_v.get("customer_name", "")))
-                        ev_rcpt = st.text_input("Receipt No", value=str(r_v.get("receipt_no", "")))
-                        ev_sales = st.number_input("Sales Include (Rp)", value=float(r_v.get("sales_include_rp") or 0.0), step=50000.0)
-                    with c2:
-                        st_opts = ["Pending", "Done", "Duplicate", "Rejected"]
-                        curr_st = str(r_v.get("claim_status", "Pending"))
-                        ev_stat = st.selectbox("Claim Status", st_opts, index=st_opts.index(curr_st) if curr_st in st_opts else 0)
-                        ev_paid = st.number_input("Recorded Paid (Rp)", value=float(r_v.get("recorded_spent_rp") or 0.0), step=50000.0)
-                        ev_note = st.text_input("Note", value=str(r_v.get("note", "")))
-
-                    b1, b2 = st.columns(2)
-                    save_v = b1.form_submit_button("Save Voucher Changes", type="primary", use_container_width=True)
-                    del_v = b2.form_submit_button("Delete This Voucher Claim", use_container_width=True)
-
-                    if save_v:
-                        conn_u = get_db_conn()
-                        conn_u.execute("""
-                            UPDATE voucher_claims
-                            SET customer_name=?, receipt_no=?, receipt_norm=?, sales_include_rp=?,
-                                claim_status=?, recorded_spent_rp=?, note=?
-                            WHERE claim_id=?
-                        """, (
-                            ev_name.strip(), ev_rcpt.strip(), normalize_receipt_no(ev_rcpt),
-                            float(ev_sales), ev_stat, float(ev_paid), ev_note.strip(), str(sel_cid)
-                        ))
-                        conn_u.commit()
-                        conn_u.close()
-                        st.cache_data.clear()
-                        st.toast(f"Updated {sel_cid}.")
-                        st.rerun()
-
-                    if del_v:
-                        conn_u = get_db_conn()
-                        conn_u.execute("DELETE FROM voucher_claims WHERE claim_id = ?", (str(sel_cid),))
-                        conn_u.commit()
-                        conn_u.close()
-                        st.cache_data.clear()
-                        st.toast(f"Deleted {sel_cid}.")
-                        st.rerun()
-
-    # --------------------------------------------------------------------------
-    # TAB 3: PARTNER POS SALES
-    # --------------------------------------------------------------------------
-    with tab_pos:
-        conn_p = get_db_conn()
-        df_p = db_read_sql("SELECT * FROM partner_pos_sales ORDER BY tx_date DESC", conn_p)
-        conn_p.close()
-
-        if df_p.empty:
-            st.info("No Partner POS records found.")
-        else:
-            p_q = st.text_input("Search Partner POS (Receipt No, Item Name, pos_id):", key="md_pos_q")
-            df_p_view = df_p.copy()
-            if p_q.strip():
-                kq = p_q.strip().lower()
-                df_p_view = df_p_view[
-                    df_p_view["receipt_no_raw"].str.lower().str.contains(kq, na=False) |
-                    df_p_view["item_raw"].str.lower().str.contains(kq, na=False) |
-                    df_p_view["pos_id"].str.lower().str.contains(kq, na=False)
-                ]
-            bulk_p = df_p_view[["pos_id", "tx_date", "store_name", "receipt_no_raw", "item_raw", "qty_num", "amt_num"]].head(200).copy()
-            bulk_p.insert(0, "Select", False)
-            ed_bulk_p = st.data_editor(
-                bulk_p,
+            st.caption(f"Showing **{len(vc_m):,}** voucher claims. Tick **Delete** or edit details directly.")
+            select_all_vc_del = st.checkbox("Select All Filtered Voucher Claims for Deletion", value=False, key="chk_all_vc_del")
+            vc_edit_cols = [
+                "claim_id", "claim_date", "claim_month", "customer_name", "store_name",
+                "receipt_no", "merchant", "ewallet_account", "account_holder_name",
+                "sales_include_rp", "calculated_voucher_rp", "recorded_spent_rp", "claim_status", "note"
+            ]
+            vc_ed_src = vc_m[vc_edit_cols].copy()
+            vc_ed_src.insert(0, "Delete", select_all_vc_del)
+            edited_vc_m = st.data_editor(
+                vc_ed_src,
                 use_container_width=True,
                 hide_index=True,
-                disabled=[c for c in bulk_p.columns if c != "Select"],
-                key="ed_bulk_del_pos"
+                disabled=["claim_id"],
+                column_config={
+                    "Delete": st.column_config.CheckboxColumn("Delete", width="small", default=False),
+                    "claim_id": st.column_config.TextColumn("Claim ID", width="small"),
+                    "claim_date": st.column_config.TextColumn("Date", width="small"),
+                    "claim_month": st.column_config.TextColumn("Month", width="small"),
+                    "customer_name": st.column_config.TextColumn("Customer", width="medium"),
+                    "store_name": st.column_config.TextColumn("Store", width="medium"),
+                    "receipt_no": st.column_config.TextColumn("Receipt No", width="small"),
+                    "merchant": st.column_config.TextColumn("Merchant", width="small"),
+                    "ewallet_account": st.column_config.TextColumn("E-Wallet No", width="medium"),
+                    "account_holder_name": st.column_config.TextColumn("Account Name", width="medium"),
+                    "sales_include_rp": st.column_config.NumberColumn("Sales (Rp)", format="Rp %,d"),
+                    "calculated_voucher_rp": st.column_config.NumberColumn("Calc Voucher", format="Rp %,d"),
+                    "recorded_spent_rp": st.column_config.NumberColumn("Paid Voucher", format="Rp %,d"),
+                    "claim_status": st.column_config.SelectboxColumn("Status", options=["Pending", "Done", "Duplicate", "Rejected"], width="small"),
+                    "note": st.column_config.TextColumn("Note", width="medium"),
+                },
+                key="ed_mgmt_vc"
             )
-            sel_p_ids = ed_bulk_p[ed_bulk_p["Select"] == True]["pos_id"].tolist()
-            if st.button(f"Delete Selected POS Rows ({len(sel_p_ids)})", disabled=(len(sel_p_ids) == 0), key="btn_bulk_del_pos"):
-                conn_d = get_db_conn()
-                db_delete_by_ids("partner_pos_sales", "pos_id", sel_p_ids, conn_d)
-                conn_d.commit()
-                conn_d.close()
+
+            del_vc_ids = edited_vc_m[edited_vc_m["Delete"] == True]["claim_id"].tolist()
+            b_vc1, b_vc2, _ = st.columns([1.3, 1.4, 2.0])
+            with b_vc1:
+                if st.button("Save Edited Voucher Claims", type="primary", use_container_width=True, key="btn_save_mgmt_vc"):
+                    orig_vc_map = {str(r["claim_id"]): r for _, r in vc_m.iterrows()}
+                    upd_vc_params = []
+                    for _, r in edited_vc_m.iterrows():
+                        cid = str(r["claim_id"])
+                        if cid in del_vc_ids:
+                            continue
+                        o = orig_vc_map.get(cid)
+                        if o is None:
+                            continue
+                        new_date = _clean_str(r["claim_date"])
+                        new_month = _clean_str(r["claim_month"]) or (new_date[:7] if len(new_date) >= 7 else "")
+                        new_rcpt = _clean_str(r["receipt_no"])
+                        new_rcpt_n = normalize_receipt_no(new_rcpt)
+                        new_ew = _clean_str(r["ewallet_account"])
+                        new_ew_n = normalize_ewallet_account(new_ew)
+                        new_tuple = (
+                            new_date, new_month, _clean_str(r["customer_name"]), _clean_str(r["store_name"]),
+                            new_rcpt, new_rcpt_n, normalize_merchant_name(r["merchant"]), new_ew, new_ew_n,
+                            _clean_str(r["account_holder_name"]), _safe_float(r["sales_include_rp"]),
+                            _safe_float(r["calculated_voucher_rp"]), _safe_float(r["recorded_spent_rp"]),
+                            _clean_str(r["claim_status"]) or "Pending", _clean_str(r["note"])
+                        )
+                        old_tuple = (
+                            _clean_str(o["claim_date"]), _clean_str(o["claim_month"]), _clean_str(o["customer_name"]),
+                            _clean_str(o["store_name"]), _clean_str(o["receipt_no"]), _clean_str(o["receipt_norm"]),
+                            _clean_str(o["merchant"]), _clean_str(o["ewallet_account"]), _clean_str(o["ewallet_norm"]),
+                            _clean_str(o["account_holder_name"]), _safe_float(o["sales_include_rp"]),
+                            _safe_float(o["calculated_voucher_rp"]), _safe_float(o["recorded_spent_rp"]),
+                            _clean_str(o["claim_status"]), _clean_str(o["note"])
+                        )
+                        if new_tuple != old_tuple:
+                            upd_vc_params.append((*new_tuple, cid))
+                    if upd_vc_params:
+                        conn = get_db_conn()
+                        conn.executemany(
+                            "UPDATE voucher_claims SET claim_date=?, claim_month=?, customer_name=?, store_name=?, "
+                            "receipt_no=?, receipt_norm=?, merchant=?, ewallet_account=?, ewallet_norm=?, account_holder_name=?, "
+                            "sales_include_rp=?, calculated_voucher_rp=?, recorded_spent_rp=?, claim_status=?, note=? WHERE claim_id=?",
+                            upd_vc_params
+                        )
+                        conn.commit()
+                        conn.close()
+                        st.cache_data.clear()
+                        st.session_state["mgmt_vc_msg"] = f"Saved edits to {len(upd_vc_params):,} voucher claim(s)!"
+                        st.rerun()
+                    else:
+                        st.info("No modified voucher rows detected.")
+            with b_vc2:
+                if st.button(f"Delete Checked Vouchers ({len(del_vc_ids)})", disabled=not del_vc_ids, use_container_width=True, key="btn_del_mgmt_vc"):
+                    conn = get_db_conn()
+                    real_deleted_vc = db_delete_by_ids("voucher_claims", "claim_id", del_vc_ids, conn)
+                    conn.commit()
+                    conn.close()
+                    st.cache_data.clear()
+                    st.session_state["mgmt_vc_msg"] = f"Deleted {real_deleted_vc:,} voucher claim(s)!"
+                    st.rerun()
+
+    with mtab3:
+        if cost_df.empty:
+            st.info("No custom event cost ledger rows saved yet.")
+        else:
+            st.caption("Tick **Delete** or edit values directly, then click Save Cost Ledger Changes.")
+            cost_ed_src = cost_df[["cost_id", "tx_month", "area_name", "vehicle_service_rp", "other_ops_rp", "cost_note"]].copy()
+            cost_ed_src.insert(0, "Delete", False)
+            edited_cost_m = st.data_editor(
+                cost_ed_src,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["cost_id"],
+                column_config={
+                    "Delete": st.column_config.CheckboxColumn("Delete", width="small", default=False),
+                    "cost_id": st.column_config.TextColumn("Cost ID", width="small"),
+                    "tx_month": st.column_config.TextColumn("Month (YYYY-MM)"),
+                    "area_name": st.column_config.TextColumn("Area"),
+                    "vehicle_service_rp": st.column_config.NumberColumn("Vehicle Service (Rp)", format="Rp %,d"),
+                    "other_ops_rp": st.column_config.NumberColumn("Other Cost (Rp)", format="Rp %,d"),
+                    "cost_note": st.column_config.TextColumn("Note", width="large"),
+                },
+                key="ed_mgmt_cost"
+            )
+            if st.button("Save / Delete Cost Ledger Changes", type="primary", key="btn_save_mgmt_cost"):
+                kept = edited_cost_m[edited_cost_m["Delete"] == False].drop(columns=["Delete"]).copy()
+                conn = get_db_conn()
+                db_to_sql(kept, "event_cost_ledger", conn, if_exists="replace", index=False)
+                conn.commit()
+                conn.close()
                 st.cache_data.clear()
-                st.toast(f"Deleted {len(sel_p_ids)} POS row(s).")
+                st.toast("Cost ledger updated!")
                 st.rerun()
 
 # ==============================================================================
-# PAGE 6: MASTER PIC, AREA SALARY, INCENTIVE TIERS & VOUCHER RULES
+# PAGE 7: MASTER PIC, AREA SALARY & VOUCHER RULES
 # ==============================================================================
 elif menu == "Master PIC, Area Salary & Rules":
-    render_hdr("Master Registry: PIC Roster, Area Salaries, Incentive Tiers & Voucher Rules")
-    st.caption("All edits made on this page are saved directly to SQLite and immediately recalculated across the entire hub.")
+    render_hdr("Master Settings: Area Salaries, PIC Quotas, Incentive Rates & Voucher Rules")
 
-    with st.container(border=True):
-        st.markdown("#### 1. E-Wallet Voucher Rules Database (Editable & Date-Versioned)")
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "1. Area Base Salaries",
+        "2. PIC Targets & Rates",
+        "3. Incentive Rule Settings",
+        "4. E-Wallet Voucher Rules"
+    ])
+
+    with tab1:
+        st.caption("Configure the official monthly base salary per operational area.")
+        edited_sal = st.data_editor(
+            sal_df,
+            use_container_width=True,
+            hide_index=True,
+            num_rows="dynamic",
+            column_config={
+                "area_name": st.column_config.TextColumn("Area Name", required=True),
+                "base_salary": st.column_config.NumberColumn("Base Salary (Rp)", min_value=0, step=50000, format="Rp %,d", required=True),
+            },
+            key="ed_sal"
+        )
+        if st.button("Save Area Salaries", type="primary"):
+            clean_sal = edited_sal.dropna(subset=["area_name"]).copy()
+            clean_sal["area_name"] = clean_sal["area_name"].astype(str).str.strip()
+            clean_sal = clean_sal[clean_sal["area_name"] != ""].drop_duplicates(subset=["area_name"], keep="last")
+            conn = get_db_conn()
+            db_to_sql(clean_sal, "area_salaries", conn, if_exists="replace", index=False)
+            conn.commit()
+            conn.close()
+            st.cache_data.clear()
+            st.toast("Area salaries saved successfully!")
+            st.rerun()
+
+    with tab2:
+        st.caption("Assign each PIC to an Area, monthly Premium & Medium targets, **Rp/L Incentive Rate**, **Active From / To**, and comma-separated **Sales Aliases**.")
+        area_opts = sal_df["area_name"].tolist() if not sal_df.empty else ["SS EVENT JABO", "SS EVENT BALI"]
+        pic_cols_order = [
+            "pic_name", "area_name", "target_premium", "target_medium",
+            "rate_premium", "rate_medium", "active_status", "active_from", "active_to", "sales_aliases"
+        ]
+        pic_edit_df = pic_df.copy()
+        for c in pic_cols_order:
+            if c not in pic_edit_df.columns:
+                pic_edit_df[c] = ""
+        edited_pic = st.data_editor(
+            pic_edit_df[pic_cols_order],
+            use_container_width=True,
+            hide_index=True,
+            num_rows="dynamic",
+            column_config={
+                "pic_name": st.column_config.TextColumn("Official PIC Name", required=True),
+                "area_name": st.column_config.SelectboxColumn("Area", options=area_opts, required=True),
+                "target_premium": st.column_config.NumberColumn("Target Premium (L/Kg)", min_value=0, step=25, default=750),
+                "target_medium": st.column_config.NumberColumn("Target Medium (L/Kg)", min_value=0, step=25, default=375),
+                "rate_premium": st.column_config.NumberColumn("Rate Premium (Rp/L)", min_value=0, step=100, format="Rp %,d", default=2500),
+                "rate_medium": st.column_config.NumberColumn("Rate Medium (Rp/L)", min_value=0, step=100, format="Rp %,d", default=1000),
+                "active_status": st.column_config.SelectboxColumn("Status", options=["Active", "Inactive"], default="Active"),
+                "active_from": st.column_config.TextColumn("Active From (YYYY-MM)", help="Month PIC joined/started (e.g. 2026-10)"),
+                "active_to": st.column_config.TextColumn("Active To (YYYY-MM)", help="Leave blank if still active"),
+                "sales_aliases": st.column_config.TextColumn("Aliases in Sales Sheet (comma-separated)", width="large"),
+            },
+            key="ed_pic"
+        )
+        if st.button("Save PIC Master Data", type="primary"):
+            clean_pic = edited_pic.dropna(subset=["pic_name"]).copy()
+            clean_pic["pic_name"] = clean_pic["pic_name"].astype(str).str.strip()
+            clean_pic["rate_premium"] = pd.to_numeric(clean_pic["rate_premium"], errors="coerce").fillna(2500.0)
+            clean_pic["rate_medium"] = pd.to_numeric(clean_pic["rate_medium"], errors="coerce").fillna(1000.0)
+            clean_pic = clean_pic[clean_pic["pic_name"] != ""].drop_duplicates(subset=["pic_name"], keep="last")
+            conn = get_db_conn()
+            db_to_sql(clean_pic, "pic_master", conn, if_exists="replace", index=False)
+            conn.commit()
+            conn.close()
+            st.cache_data.clear()
+            st.toast("PIC Master saved successfully!")
+            st.rerun()
+
+    with tab3:
         st.caption(
-            "Claims on or after `effective_from` automatically use the matching rule. "
-            "For example: before `2026-12-11` uses Rp 1.000.000 min spend, while `2026-12-11` onwards uses Rp 1.500.000 min spend."
+            "Configure the global **Minimum Achievement Threshold (%)** required to unlock **per-liter/kg Incentive Payout**. "
+            "Individual **Premium / Medium Targets** and **Rp/L Rates** are editable in Tab 2 (*PIC Targets & Rates*)."
+        )
+        ic_r1, ic_r2 = st.columns([1.2, 2.0])
+        with ic_r1:
+            new_min_achv = st.number_input(
+                "Minimum Tier Achievement Threshold (%):",
+                min_value=0.0,
+                max_value=200.0,
+                value=float(min_achv_pct_db),
+                step=5.0,
+                format="%.1f",
+                key="input_min_achv_pct"
+            )
+            if st.button("Save Achievement Threshold", type="primary", use_container_width=True):
+                conn = get_db_conn()
+                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('min_achv_pct', ?)", (str(new_min_achv),))
+                conn.commit()
+                conn.close()
+                st.cache_data.clear()
+                st.toast(f"Threshold updated to {new_min_achv:.1f}%!")
+                st.rerun()
+        with ic_r2:
+            st.info(
+                f"**Active Payout Formula:**\n"
+                f"- If **Premium Achievement >= {new_min_achv:.0f}%** → `Premium Incentive = Achv Premium (L/Kg) x Rate Premium (Rp/L)`\n"
+                f"- If **Medium Achievement >= {new_min_achv:.0f}%** → `Medium Incentive = Achv Medium (L/Kg) x Rate Medium (Rp/L)`\n"
+                f"- Both tiers are evaluated **independently** and summed into **Total Incentive (Rp)**."
+            )
+
+    with tab4:
+        st.caption(
+            "Manage date-effective E-Wallet Voucher Rules. When you save changes, all existing voucher claims in the database "
+            "are automatically recalculated using the rule active on each claim's transaction date."
         )
         edited_rules = st.data_editor(
             rules_df[["effective_from", "min_spend_rp", "voucher_unit_rp", "max_voucher_rp", "is_multiple", "rule_note"]],
@@ -4746,130 +5030,29 @@ elif menu == "Master PIC, Area Salary & Rules":
             num_rows="dynamic",
             column_config={
                 "effective_from": st.column_config.TextColumn("Effective From (YYYY-MM-DD)", required=True),
-                "min_spend_rp": st.column_config.NumberColumn("Min. Spend (Rp)", min_value=0, step=100000, format="Rp %,d", required=True),
-                "voucher_unit_rp": st.column_config.NumberColumn("Voucher per Step (Rp)", min_value=0, step=10000, format="Rp %,d", required=True),
-                "max_voucher_rp": st.column_config.NumberColumn("Max Voucher Cap (Rp)", min_value=0, step=50000, format="Rp %,d", required=True),
-                "is_multiple": st.column_config.SelectboxColumn("Applies in Multiples (1=Yes, 0=No)", options=[1, 0], required=True),
-                "rule_note": st.column_config.TextColumn("Rule Description / Note", width="large"),
+                "min_spend_rp": st.column_config.NumberColumn("Min Spend (Rp)", min_value=0, step=100000, format="Rp %,d", required=True),
+                "voucher_unit_rp": st.column_config.NumberColumn("Voucher Unit (Rp)", min_value=0, step=10000, format="Rp %,d", required=True),
+                "max_voucher_rp": st.column_config.NumberColumn("Max Cap (Rp)", min_value=0, step=50000, format="Rp %,d", required=True),
+                "is_multiple": st.column_config.CheckboxColumn("Applies in Multiples?", default=True),
+                "rule_note": st.column_config.TextColumn("Rule Description", width="large"),
             },
-            key="ed_voucher_rules"
+            key="ed_rules"
         )
-        if st.button("Save Voucher Rules & Recalculate All Claims", type="primary"):
+        if st.button("Save Voucher Rules & Recalculate Claims", type="primary"):
             clean_r = edited_rules.dropna(subset=["effective_from"]).copy()
             clean_r["effective_from"] = clean_r["effective_from"].astype(str).str.strip()
-            clean_r = clean_r[clean_r["effective_from"] != ""]
+            clean_r["is_multiple"] = clean_r["is_multiple"].apply(lambda x: 1 if bool(x) else 0)
+            clean_r = clean_r.sort_values("effective_from", ascending=True).reset_index(drop=True)
             conn = get_db_conn()
             db_to_sql(clean_r, "voucher_rules", conn, if_exists="replace", index=False)
-
-            existing_vc, sales_df, pos_df_db = db_read_batch([
-                ("SELECT * FROM voucher_claims", None),
-                ("SELECT no_receipt, sales_rp FROM sales_transactions", None),
-                ("SELECT rcpt_norm, amt_num FROM partner_pos_sales", None),
-            ], conn)
-            if not existing_vc.empty:
-                recomp = recompute_voucher_security_and_values(existing_vc, clean_r, sales_df=sales_df, partner_pos_df=pos_df_db)
+            vc_now = db_read_sql("SELECT * FROM voucher_claims", conn)
+            if not vc_now.empty:
+                tx_now = db_read_sql("SELECT no_receipt, sales_rp FROM sales_transactions", conn)
+                pos_now = db_read_sql("SELECT rcpt_norm, amt_num FROM partner_pos_sales", conn)
+                recomp = recompute_voucher_security_and_values(vc_now, clean_r, sales_df=tx_now, partner_pos_df=pos_now)
                 db_to_sql(recomp, "voucher_claims", conn, if_exists="replace", index=False)
-
             conn.commit()
             conn.close()
             st.cache_data.clear()
-            st.toast("Voucher rules updated & claims recalculated!")
-            st.rerun()
-
-    col_m1, col_m2 = st.columns(2)
-    with col_m1:
-        with st.container(border=True):
-            st.markdown("#### 2. Area Base Salaries (Editable)")
-            edited_sal = st.data_editor(
-                sal_df,
-                use_container_width=True,
-                hide_index=True,
-                num_rows="dynamic",
-                column_config={
-                    "area_name": st.column_config.TextColumn("Area Name", required=True),
-                    "base_salary": st.column_config.NumberColumn("Base Salary (Rp)", min_value=0, step=50000, format="Rp %,d", required=True),
-                },
-                key="ed_area_sal"
-            )
-            if st.button("Save Area Salary Changes", type="primary", use_container_width=True):
-                clean_s = edited_sal.dropna(subset=["area_name"]).copy()
-                clean_s["area_name"] = clean_s["area_name"].astype(str).str.strip()
-                clean_s = clean_s[clean_s["area_name"] != ""]
-                conn = get_db_conn()
-                db_to_sql(clean_s, "area_salaries", conn, if_exists="replace", index=False)
-                conn.commit()
-                conn.close()
-                st.cache_data.clear()
-                st.toast("Area salaries saved!")
-                st.rerun()
-
-    with col_m2:
-        with st.container(border=True):
-            st.markdown("#### 3. Global Incentive Scheme Defaults (Editable)")
-            st.caption("Achieving >= Min. Threshold on Premium OR Medium unlocks per-liter payout for that tier.")
-            sc1, sc2 = st.columns(2)
-            with sc1:
-                new_def_t_prem = st.number_input("Default Target Premium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_premium"].iloc[0]) if not pic_df.empty else 750.0, step=25.0, format="%.0f", key="in_def_t_prem")
-                new_def_r_prem = st.number_input("Default Rate Premium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_premium"].iloc[0]) if not pic_df.empty else 2500.0, step=250.0, format="%.0f", key="in_def_r_prem")
-            with sc2:
-                new_def_t_med = st.number_input("Default Target Medium (L/Kg):", min_value=0.0, max_value=50000.0, value=float(pic_df["target_medium"].iloc[0]) if not pic_df.empty else 375.0, step=25.0, format="%.0f", key="in_def_t_med")
-                new_def_r_med = st.number_input("Default Rate Medium (Rp/L):", min_value=0.0, max_value=100000.0, value=float(pic_df["rate_medium"].iloc[0]) if not pic_df.empty else 1000.0, step=250.0, format="%.0f", key="in_def_r_med")
-            new_min_achv = st.number_input("Min. Tier Achievement (%):", min_value=1.0, max_value=300.0, value=float(min_achv_pct_db), step=5.0, format="%.0f", key="in_min_achv")
-
-            if st.button("Apply Global Scheme to All PICs & Save", type="primary", use_container_width=True):
-                conn = get_db_conn()
-                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('min_achv_pct', ?)", (str(new_min_achv),))
-                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('default_rate_premium', ?)", (str(new_def_r_prem),))
-                conn.execute("INSERT OR REPLACE INTO app_settings (setting_key, setting_value) VALUES ('default_rate_medium', ?)", (str(new_def_r_med),))
-                conn.execute(
-                    "UPDATE pic_master SET target_premium = ?, target_medium = ?, rate_premium = ?, rate_medium = ?",
-                    (float(new_def_t_prem), float(new_def_t_med), float(new_def_r_prem), float(new_def_r_med))
-                )
-                conn.commit()
-                conn.close()
-                st.cache_data.clear()
-                st.toast("Global incentive scheme applied to all PICs!")
-                st.rerun()
-
-    with st.container(border=True):
-        st.markdown("#### 4. Master PIC Roster, Area Assignment, Quotas & Per-Liter Rates (Editable)")
-        area_choices = sal_df["area_name"].tolist() if not sal_df.empty else ["SS EVENT JABO", "SS EVENT BALI"]
-        pic_cols_order = [
-            "pic_name", "area_name", "target_premium", "rate_premium",
-            "target_medium", "rate_medium", "active_status",
-            "sales_aliases", "active_from", "active_to"
-        ]
-        edited_pic = st.data_editor(
-            pic_df[pic_cols_order],
-            use_container_width=True,
-            hide_index=True,
-            num_rows="dynamic",
-            column_config={
-                "pic_name": st.column_config.TextColumn("Official PIC Name", width="medium", required=True),
-                "area_name": st.column_config.SelectboxColumn("Area", options=area_choices, width="small", required=True),
-                "target_premium": st.column_config.NumberColumn("Target Prem. (L)", min_value=0, step=25, format="%.0f", default=750),
-                "rate_premium": st.column_config.NumberColumn("Rate Prem. (Rp/L)", min_value=0, step=250, format="Rp %,d", default=2500),
-                "target_medium": st.column_config.NumberColumn("Target Med. (L)", min_value=0, step=25, format="%.0f", default=375),
-                "rate_medium": st.column_config.NumberColumn("Rate Med. (Rp/L)", min_value=0, step=250, format="Rp %,d", default=1000),
-                "active_status": st.column_config.SelectboxColumn("Status", options=["Active", "Inactive"], width="small", default="Active"),
-                "sales_aliases": st.column_config.TextColumn("Sales Form Aliases (comma-separated)", width="large"),
-                "active_from": st.column_config.TextColumn("Active From (YYYY-MM)", width="small"),
-                "active_to": st.column_config.TextColumn("Active To (YYYY-MM)", width="small"),
-            },
-            key="ed_pic_master"
-        )
-        if st.button("Save Master PIC Changes", type="primary"):
-            clean_p = edited_pic.dropna(subset=["pic_name"]).copy()
-            clean_p["pic_name"] = clean_p["pic_name"].astype(str).str.strip()
-            clean_p = clean_p[clean_p["pic_name"] != ""]
-            clean_p["target_premium"] = pd.to_numeric(clean_p["target_premium"], errors="coerce").fillna(750.0)
-            clean_p["target_medium"] = pd.to_numeric(clean_p["target_medium"], errors="coerce").fillna(375.0)
-            clean_p["rate_premium"] = pd.to_numeric(clean_p["rate_premium"], errors="coerce").fillna(2500.0)
-            clean_p["rate_medium"] = pd.to_numeric(clean_p["rate_medium"], errors="coerce").fillna(1000.0)
-            conn = get_db_conn()
-            db_to_sql(clean_p, "pic_master", conn, if_exists="replace", index=False)
-            conn.commit()
-            conn.close()
-            st.cache_data.clear()
-            st.toast("Master PIC roster saved!")
+            st.toast("Voucher rules updated & all claims recalculated!")
             st.rerun()
